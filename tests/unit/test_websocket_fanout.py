@@ -86,3 +86,46 @@ class WebsocketFanoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await delivery, 40)
         self.assertGreater(peak, 1)
         self.assertLessEqual(peak, 32)
+
+    async def test_cancelled_bootstrap_unregisters_the_socket(self):
+        entered = asyncio.Event()
+
+        async def bootstrap(_ws):
+            entered.set()
+            await asyncio.Event().wait()
+
+        hub = FastAPIWsHub("klines", on_client_connected=bootstrap)
+        ws = client()
+        connecting = asyncio.create_task(hub.connect(ws, topics="market"))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        connecting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await connecting
+        self.assertEqual(await hub.client_count(), 0)
+        self.assertEqual(await hub.broadcast_json(1, topic="market"), 0)
+        ws.send_text.assert_not_awaited()
+
+    async def test_cancelled_send_cannot_leave_an_older_worker_running(self):
+        blocked = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def blocking_send(message):
+            if message == "1":
+                blocked.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+        async def cancelled_send(message):
+            if message == "1":
+                await blocked.wait()
+                raise asyncio.CancelledError
+
+        hub = FastAPIWsHub("klines")
+        for ws in (client(blocking_send), client(cancelled_send)):
+            await hub.connect(ws, topics="market")
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(hub.broadcast_json(1, topic="market"), timeout=1)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(await hub.broadcast_json(2, topic="market"), 2)

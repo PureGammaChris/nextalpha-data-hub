@@ -84,6 +84,9 @@ class FastAPIWsHub:
         if self._on_client_connected is not None:
             try:
                 await self._on_client_connected(ws)
+            except asyncio.CancelledError:
+                await self.disconnect(ws)
+                raise
             except Exception:
                 logger.exception("ws.client.bootstrap.failed name=%s", self._name)
 
@@ -180,8 +183,17 @@ class FastAPIWsHub:
                             pass
                 return sent
 
-            workers = min(_MAX_FANOUT_WORKERS, len(clients))
-            return sum(await asyncio.gather(*(send_remaining() for _ in range(workers))))
+            worker_count = min(_MAX_FANOUT_WORKERS, len(clients))
+            workers = [asyncio.create_task(send_remaining()) for _ in range(worker_count)]
+            try:
+                return sum(await asyncio.gather(*workers))
+            except (asyncio.CancelledError, Exception):
+                # A cancelled child does not cancel its gather siblings. Finish
+                # their cleanup before releasing the broadcast-order lock.
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
 
     async def client_count(self, topic: str | None = None) -> int:
         async with self._lock:
