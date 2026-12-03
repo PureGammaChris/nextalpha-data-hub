@@ -37,28 +37,33 @@ def create_app(config_path: str, service_mode: ServiceMode | None = None) -> Fas
     klines_hub._on_client_connected = app_runtime._on_klines_client_connected
     klines_hub._on_client_message = app_runtime._on_klines_client_message
 
-    stop_event = asyncio.Event()
     runtime_task: asyncio.Task[None] | None = None
-
     logger = logging.getLogger(__name__)
-
-    def _log_runtime_exit(task: asyncio.Task[None]) -> None:
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            logger.error("runtime.task.failed", exc_info=exc)
-        elif not stop_event.is_set():
-            logger.error("runtime.task.exited_unexpectedly")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         nonlocal runtime_task
-        runtime_task = asyncio.create_task(app_runtime.run(stop_event))
-        runtime_task.add_done_callback(_log_runtime_exit)
+        stop_event = asyncio.Event()
+        shutting_down = False
+
+        async def run_runtime() -> None:
+            try:
+                await app_runtime.run(stop_event)
+            except asyncio.CancelledError:
+                if not shutting_down:
+                    logger.warning("runtime.task.cancelled_unexpectedly")
+                raise
+            except Exception:
+                logger.exception("runtime.task.failed")
+                raise
+            if not shutting_down:
+                logger.error("runtime.task.exited_unexpectedly")
+
+        runtime_task = asyncio.create_task(run_runtime())
         try:
             yield
         finally:
+            shutting_down = True
             stop_event.set()
             if runtime_task is not None and not runtime_task.done():
                 runtime_task.cancel()
