@@ -167,7 +167,9 @@ def load_config(path: str | Path, service_mode: str | None = None) -> AppConfig:
     For webhook.url / webhook.alerts_url an empty or null
     YAML value is treated as unset so WEBHOOK__URL etc. can supply it.
     """
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if data is None:
+        data = {}
     if not isinstance(data, dict):
         raise ValueError(f"config file {path} must contain a YAML mapping")
     data = _drop_empty_webhook_fields(data)

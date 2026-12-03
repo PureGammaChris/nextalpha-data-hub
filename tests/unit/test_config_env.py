@@ -60,6 +60,14 @@ def test_empty_yaml_file(tmp_path: Path) -> None:
     assert isinstance(load_config(path), AppConfig)
 
 
+@pytest.mark.parametrize("document", ["[]", "false", "0", "''", "[1]"])
+def test_non_mapping_config_is_rejected(tmp_path: Path, document: str) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(document, encoding="utf-8")
+    with pytest.raises(ValueError, match="must contain a YAML mapping"):
+        load_config(path)
+
+
 @pytest.mark.parametrize("name", CONFIG_FILES)
 def test_repo_configs_validate_and_contain_no_webhook_secrets(name: str) -> None:
     cfg = load_config(REPO_ROOT / name)
