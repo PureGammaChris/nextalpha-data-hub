@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 
 import orjson
 import websockets
@@ -52,7 +52,7 @@ class WsBroadcaster:
     async def broadcast_json(self, payload: object, topic: str | None = None) -> int:
         msg = orjson.dumps(payload).decode("utf-8")
         async with self._lock:
-            clients: Iterable[WebSocketServerProtocol] = tuple(self._clients)
+            clients = tuple(self._clients)
         if not clients:
             return 0
 
@@ -61,17 +61,12 @@ class WsBroadcaster:
                 await ws.send(msg)
                 return True
             except Exception:
+                async with self._lock:
+                    self._clients.discard(ws)
                 return False
 
-        results = await asyncio.gather(*[_send_one(c) for c in clients], return_exceptions=False)
-        sent = sum(1 for ok in results if ok)
-
-        if sent != len(tuple(clients)):
-            async with self._lock:
-                stale = {c for c in self._clients if c.closed}
-                for c in stale:
-                    self._clients.discard(c)
-        return sent
+        results = await asyncio.gather(*(_send_one(ws) for ws in clients))
+        return sum(results)
 
     async def client_count(self, topic: str | None = None) -> int:
         async with self._lock:
