@@ -43,3 +43,23 @@ class BackfillCloseBoundaryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(start=start):
                 result = await self.fetch_at(start, 120_100, [bar(60_000, "100")])
                 self.assertEqual([c.open_time_ms for c in result], expected)
+
+    async def test_exact_repair_skips_an_open_target_until_the_next_millisecond(self):
+        target_close_ms = 119_999
+        request = httpx.Request("GET", "https://exchange.test/klines")
+        client = AsyncMock()
+        client.get.return_value = httpx.Response(200, request=request, json=[bar(60_000, "120")])
+        market = BinanceClient(AppConfig())
+
+        for now_ms in (119_950, target_close_ms):
+            with self.subTest(now_ms=now_ms), patch("nextalpha_market_watcher.binance_client.time") as clock:
+                clock.time.return_value = now_ms / 1000
+                self.assertIsNone(await market.fetch_exact_closed_kline_rest(client, "BTCUSDT", "1m", target_close_ms))
+        client.get.assert_not_awaited()
+
+        with patch("nextalpha_market_watcher.binance_client.time") as clock:
+            clock.time.return_value = 120
+            closed = await market.fetch_exact_closed_kline_rest(client, "BTCUSDT", "1m", target_close_ms)
+        self.assertEqual(closed.close_time_ms, target_close_ms)
+        self.assertEqual(str(closed.close_price), "120")
+        self.assertEqual(client.get.await_args.kwargs["params"]["endTime"], target_close_ms)

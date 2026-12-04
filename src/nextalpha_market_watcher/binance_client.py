@@ -271,6 +271,9 @@ class BinanceClient:
         interval: str,
         close_time_ms: int,
     ) -> ClosedKline | None:
+        # Binance includes the last millisecond in the still-forming candle.
+        if close_time_ms >= int(time.time() * 1000):
+            return None
         # Query with endTime to target the expected closed candle window.
         url = f"{self._cfg.binance.rest_base}/fapi/v1/klines"
         params = {
