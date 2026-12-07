@@ -8,6 +8,8 @@ import orjson
 import websockets
 from websockets.server import WebSocketServerProtocol
 
+from .ws_fanout import send_to_recipients
+
 logger = logging.getLogger(__name__)
 
 
@@ -19,14 +21,18 @@ class WsBroadcaster:
         name: str,
         on_client_connected: Callable[[WebSocketServerProtocol], Awaitable[None]] | None = None,
         default_topic: str | None = None,
+        *,
+        send_timeout_s: float = 5.0,
     ) -> None:
         self._host = host
         self._port = port
         self._name = name
         self._on_client_connected = on_client_connected
         self._default_topic = default_topic
+        self._send_timeout_s = max(0.1, float(send_timeout_s))
         self._clients: set[WebSocketServerProtocol] = set()
         self._lock = asyncio.Lock()
+        self._broadcast_lock = asyncio.Lock()
 
     async def serve_until_stop(self, stop: asyncio.Event) -> None:
         async def _handler(ws: WebSocketServerProtocol) -> None:
@@ -50,23 +56,28 @@ class WsBroadcaster:
             await stop.wait()
 
     async def broadcast_json(self, payload: object, topic: str | None = None) -> int:
-        msg = orjson.dumps(payload).decode("utf-8")
-        async with self._lock:
-            clients = tuple(self._clients)
-        if not clients:
-            return 0
+        message = orjson.dumps(payload).decode("utf-8")
+        async with self._broadcast_lock:
+            async with self._lock:
+                clients = tuple(self._clients)
 
-        async def _send_one(ws: WebSocketServerProtocol) -> bool:
-            try:
-                await ws.send(msg)
-                return True
-            except Exception:
-                async with self._lock:
-                    self._clients.discard(ws)
-                return False
+            async def send_one(ws: WebSocketServerProtocol) -> bool:
+                try:
+                    async with asyncio.timeout(self._send_timeout_s):
+                        await ws.send(message)
+                    return True
+                except Exception as exc:
+                    async with self._lock:
+                        self._clients.discard(ws)
+                    logger.warning("ws.client.send_failed name=%s error=%s", self._name, type(exc).__name__)
+                    try:
+                        async with asyncio.timeout(1.0):
+                            await ws.close()
+                    except Exception:
+                        pass
+                    return False
 
-        results = await asyncio.gather(*(_send_one(ws) for ws in clients))
-        return sum(results)
+            return await send_to_recipients(clients, send_one)
 
     async def client_count(self, topic: str | None = None) -> int:
         async with self._lock:

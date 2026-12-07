@@ -8,8 +8,9 @@ from urllib.parse import unquote
 import orjson
 from fastapi import WebSocket
 
+from .ws_fanout import send_to_recipients
+
 logger = logging.getLogger(__name__)
-_MAX_FANOUT_WORKERS = 32
 
 
 class FastAPIWsHub:
@@ -159,41 +160,23 @@ class FastAPIWsHub:
                     ws for ws, subscriptions in self._client_topics.items()
                     if topic is None or topic in subscriptions or "*" in subscriptions
                 ]
-            if not clients:
-                return 0
 
-            # Each worker takes the next recipient before its next await. This
-            # bounds concurrent sends without creating a task for every socket.
-            recipients = iter(clients)
-
-            async def send_remaining() -> int:
-                sent = 0
-                for ws in recipients:
+            async def send_one(ws: WebSocket) -> bool:
+                try:
+                    async with asyncio.timeout(self._send_timeout_s):
+                        await ws.send_text(message)
+                    return True
+                except Exception as exc:
+                    logger.warning("ws.client.send_failed name=%s error=%s", self._name, type(exc).__name__)
+                    await self.disconnect(ws)
                     try:
-                        async with asyncio.timeout(self._send_timeout_s):
-                            await ws.send_text(message)
-                        sent += 1
-                    except Exception as exc:
-                        logger.warning("ws.client.send_failed name=%s error=%s", self._name, type(exc).__name__)
-                        await self.disconnect(ws)
-                        try:
-                            async with asyncio.timeout(1.0):
-                                await ws.close()
-                        except Exception:
-                            pass
-                return sent
+                        async with asyncio.timeout(1.0):
+                            await ws.close()
+                    except Exception:
+                        pass
+                    return False
 
-            worker_count = min(_MAX_FANOUT_WORKERS, len(clients))
-            workers = [asyncio.create_task(send_remaining()) for _ in range(worker_count)]
-            try:
-                return sum(await asyncio.gather(*workers))
-            except (asyncio.CancelledError, Exception):
-                # A cancelled child does not cancel its gather siblings. Finish
-                # their cleanup before releasing the broadcast-order lock.
-                for worker in workers:
-                    worker.cancel()
-                await asyncio.gather(*workers, return_exceptions=True)
-                raise
+            return await send_to_recipients(clients, send_one)
 
     async def client_count(self, topic: str | None = None) -> int:
         async with self._lock:

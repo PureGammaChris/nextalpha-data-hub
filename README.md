@@ -48,6 +48,8 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build \
 本机一条进程跑全功能（不推荐与 compose 双服务同时跑同一 Redis 全量）：  
 `nextalpha-watcher run --config config.example.yaml --mode all`
 
+FastAPI 和独立 WebSocket 服务都按广播调用顺序发送消息，一次广播最多并发写入 32 个客户端；单次写入默认最多等待 5 秒。写入失败或超时的连接会从广播列表移除，并尽力关闭。慢连接不会阻止同批次其他可写连接先收到消息，但包含该连接的广播仍可能延后下一批消息。
+
 ### 本机 Python
 
 ```bash
