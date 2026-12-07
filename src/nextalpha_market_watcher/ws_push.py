@@ -33,12 +33,12 @@ class WsBroadcaster:
             async with self._lock:
                 self._clients.add(ws)
             logger.info("ws.client.connected name=%s clients=%s", self._name, len(self._clients))
-            if self._on_client_connected is not None:
-                try:
-                    await self._on_client_connected(ws)
-                except Exception:
-                    logger.exception("ws.client.bootstrap.failed name=%s", self._name)
             try:
+                if self._on_client_connected is not None:
+                    try:
+                        await self._on_client_connected(ws)
+                    except Exception:
+                        logger.exception("ws.client.bootstrap.failed name=%s", self._name)
                 await ws.wait_closed()
             finally:
                 async with self._lock:
