@@ -1342,6 +1342,7 @@ class App:
                 while len(self._pending_latency) >= cap:
                     drop = next(iter(self._pending_latency))
                     self._pending_latency.pop(drop, None)
+                    self._event_close_time.pop(drop, None)
                 event_key = (topic, event_id)
                 self._pending_latency[event_key] = ev
                 if close_time_ms > 0:
