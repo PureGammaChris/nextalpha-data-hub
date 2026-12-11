@@ -105,7 +105,7 @@ class App:
         self._klines_ws_batch_size = max(1, self._cfg.websocket.klines_ws_batch_size)
         self._klines_passthrough_mode = bool(self._cfg.websocket.klines_passthrough_mode)
         self._rest_repair_delay_ms = self._resolve_rest_repair_delay_ms(self._klines_interval)
-        self._rest_repairing_close_times: set[int] = set()
+        self._rest_repairing_batches: dict[int, dict[str, dict]] = {}
         self._log_full_missing_symbols = self._cfg.websocket.klines_log_full_missing_symbols
         self._pending_latency: dict[tuple[str, str], LatencyEvent] = {}
         self._pending_latency_lock = asyncio.Lock()
@@ -446,7 +446,7 @@ class App:
             self._pending_by_close.clear()
             self._pending_has_ws.clear()
             self._pending_first_ingest_ms.clear()
-            self._rest_repairing_close_times.clear()
+            self._rest_repairing_batches.clear()
         async with self._passthrough_shard_lock:
             self._passthrough_shard_buffers.clear()
             self._passthrough_shard_meta.clear()
@@ -1011,40 +1011,47 @@ class App:
         if self._rest_repair_delay_ms <= 0:
             return
 
-        min_required = max(1, math.ceil(len(self._expected_symbols) * self._min_publish_ratio))
-        repair_targets: list[tuple[int, int]] = []
         async with self._pending_lock:
-            for close_time_ms, rows_by_symbol in self._pending_by_close.items():
-                if close_time_ms in self._rest_repairing_close_times:
+            pending_batches = list(self._pending_by_close.items())
+        for close_time_ms, rows_by_symbol in pending_batches:
+            async with self._pending_lock:
+                # A symbol refresh can create a different batch with the same close time.
+                if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
+                    continue
+                if close_time_ms in self._rest_repairing_batches:
                     continue
                 first_ingest_ms = self._pending_first_ingest_ms.get(close_time_ms)
                 if first_ingest_ms is None:
                     continue
+                min_required = max(1, math.ceil(len(self._expected_symbols) * self._min_publish_ratio))
                 if len(rows_by_symbol) >= min_required:
                     continue
                 wait_ms = max(0, now_ms - first_ingest_ms)
                 if wait_ms < self._rest_repair_delay_ms:
                     continue
-                self._rest_repairing_close_times.add(close_time_ms)
-                repair_targets.append((close_time_ms, wait_ms))
-
-        for close_time_ms, wait_ms in repair_targets:
+                self._rest_repairing_batches[close_time_ms] = rows_by_symbol
             try:
-                await self._repair_close_time_with_rest(close_time_ms, wait_ms, min_required)
+                await self._repair_close_time_with_rest(close_time_ms, rows_by_symbol, wait_ms, min_required)
             finally:
                 async with self._pending_lock:
-                    self._rest_repairing_close_times.discard(close_time_ms)
+                    if self._rest_repairing_batches.get(close_time_ms) is rows_by_symbol:
+                        self._rest_repairing_batches.pop(close_time_ms)
 
-    async def _repair_close_time_with_rest(self, close_time_ms: int, wait_ms: int, min_required: int) -> None:
+    async def _repair_close_time_with_rest(
+        self,
+        close_time_ms: int,
+        rows_by_symbol: dict[str, dict],
+        wait_ms: int,
+        min_required: int,
+    ) -> None:
         async with self._pending_lock:
-            rows_by_symbol = self._pending_by_close.get(close_time_ms)
-            if not rows_by_symbol:
+            if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
                 return
-            missing_symbols = sorted(self._expected_symbols - set(rows_by_symbol.keys()))
+            missing_symbols = sorted(self._expected_symbols.difference(rows_by_symbol))
+            expected_symbols = len(self._expected_symbols)
             first_ingest_ms = self._pending_first_ingest_ms.get(close_time_ms)
         if not missing_symbols:
             return
-        expected_symbols = len(self._expected_symbols)
         publish_required = min_required
         if self._max_missing_symbols > 0 and wait_ms >= self._full_batch_max_wait_ms:
             tolerant_required = max(1, expected_symbols - self._max_missing_symbols)
@@ -1064,12 +1071,11 @@ class App:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
             for symbol in missing_symbols:
                 async with self._pending_lock:
-                    rows_now = self._pending_by_close.get(close_time_ms)
-                    if not rows_now:
+                    if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
                         return
-                    if len(rows_now) >= publish_required:
+                    if len(rows_by_symbol) >= publish_required:
                         break
-                    if symbol in rows_now:
+                    if symbol in rows_by_symbol:
                         continue
                 try:
                     kline = await self._binance.fetch_exact_closed_kline_rest(
@@ -1088,24 +1094,24 @@ class App:
                     continue
                 if kline is None:
                     continue
-                self._ingest_1h += 1
-                got_after_repair = 0
                 async with self._pending_lock:
-                    rows_now = self._pending_by_close.get(close_time_ms)
-                    if rows_now is None or symbol in rows_now:
+                    if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
+                        return
+                    self._ingest_1h += 1
+                    if symbol in rows_by_symbol:
                         continue
-                    rows_now[symbol] = self._kline_row_dict(kline)
-                    got_after_repair = len(rows_now)
-                repaired += 1
-                if got_after_repair >= publish_required:
-                    break
+                    rows_by_symbol[symbol] = self._kline_row_dict(kline)
+                    repaired += 1
+                    if len(rows_by_symbol) >= publish_required:
+                        break
 
         maybe_flush_rows: dict[str, dict] | None = None
         async with self._pending_lock:
-            rows_now = self._pending_by_close.get(close_time_ms, {})
-            got = len(rows_now)
+            if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
+                return
+            got = len(rows_by_symbol)
             if got >= publish_required:
-                maybe_flush_rows = self._pending_by_close.pop(close_time_ms, {})
+                maybe_flush_rows = self._pending_by_close.pop(close_time_ms)
                 self._pending_has_ws.pop(close_time_ms, None)
                 first_ingest_ms = self._pending_first_ingest_ms.pop(close_time_ms, first_ingest_ms)
                 self._mark_close_time_published_locked(close_time_ms)
