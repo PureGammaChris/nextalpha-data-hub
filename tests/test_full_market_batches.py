@@ -202,6 +202,106 @@ class FullMarketBatchTest(unittest.IsolatedAsyncioTestCase):
                 flush_task.cancel()
                 await asyncio.gather(flush_task, return_exceptions=True)
 
+    async def test_stop_drains_a_repaired_batch_waiting_for_publish_capacity(self):
+        cfg = AppConfig(
+            service_mode="klines",
+            websocket=WebSocketPushConfig(klines_full_batch_only=True, klines_rest_repair_delay_ms=100),
+        )
+        app = App(cfg, klines_ws=AsyncMock())
+        self.addAsyncCleanup(app._latency_redis.aclose)
+        close_ms = HOUR_MS - 1
+        await app._reset_full_klines_batch_state(["ADAUSDT", "DOTUSDT"])
+        await app._add_full_topic_kline(candle("ADAUSDT", "1h", close_ms, "ws"))
+        rest_row = candle("DOTUSDT", "1h", close_ms, "rest")
+        app._publish_queue = queue = asyncio.Queue(maxsize=1)
+        queue.put_nowait("earlier batch")
+        putting = asyncio.Event()
+        stop = asyncio.Event()
+        stopping = asyncio.Event()
+        ticks = asyncio.Queue()
+        put = queue.put
+
+        async def wait_for_capacity(item):
+            putting.set()
+            await put(item)
+
+        async def wait_for_tick(_seconds):
+            await ticks.get()
+            if stop.is_set():
+                stopping.set()
+
+        with (
+            patch.object(asyncio, "sleep", wait_for_tick),
+            patch.object(queue, "put", wait_for_capacity),
+            patch.object(app._binance, "fetch_exact_closed_kline_rest", return_value=rest_row),
+        ):
+            flush_task = asyncio.create_task(app._run_klines_stale_flush(stop))
+            try:
+                ticks.put_nowait(None)
+                await asyncio.wait_for(putting.wait(), timeout=1)
+                stop.set()
+                ticks.put_nowait(None)
+                await asyncio.wait_for(stopping.wait(), timeout=1)
+                self.assertEqual(queue.get_nowait(), "earlier batch")
+                queue.task_done()
+                await asyncio.wait_for(flush_task, timeout=1)
+            finally:
+                flush_task.cancel()
+                await asyncio.gather(flush_task, return_exceptions=True)
+        self.assertEqual(queue.qsize(), 1)
+        _, published_close, rows, *_ = queue.get_nowait()
+        self.assertEqual(published_close, close_ms)
+        self.assertEqual(set(rows), {"ADAUSDT", "DOTUSDT"})
+        queue.task_done()
+        self.assertFalse(app._rest_repairing_batches)
+
+    async def test_stop_drains_publish_then_latency_after_the_last_batch(self):
+        cfg = AppConfig(service_mode="klines", websocket=WebSocketPushConfig(klines_major_symbols=[]))
+        ws = AsyncMock()
+        app = App(cfg, klines_ws=ws)
+        stop = asyncio.Event()
+        close_ms = HOUR_MS - 1
+        event = {"close_time_ms": str(close_ms)}
+        stages = []
+
+        async def serve(done):
+            await done.wait()
+            stages.append("closed")
+
+        ws.serve_until_stop.side_effect = serve
+
+        async def ingest(_symbols):
+            await asyncio.Event().wait()
+
+        async def finish_batch(_stop):
+            await stop.wait()
+            await app._enqueue_publish(close_ms, {"ADAUSDT": {}}, None)
+
+        async def publish(*_args, **_kwargs):
+            stages.append("published")
+            await app._latency_write_queue.put(event)
+
+        with (
+            patch("nextalpha_market_watcher.app.start_metrics_server"),
+            patch.object(app._binance, "fetch_symbols", return_value=["ADAUSDT"]),
+            patch.object(app, "_run_ingestion", ingest),
+            patch.object(app, "_run_heartbeat", side_effect=lambda _stop: stop.set()),
+            patch.object(app, "_run_klines_stale_flush", finish_batch),
+            patch.object(app, "_flush_close_time", side_effect=publish) as flush,
+            patch.object(app._latency_redis, "pipeline") as pipeline,
+        ):
+            pipeline.return_value.execute = AsyncMock()
+            await asyncio.wait_for(app.run(stop), timeout=3)
+
+        flush.assert_awaited_once()
+        self.assertEqual(stages, ["published", "closed"])
+        self.assertEqual(flush.await_args.args[1], close_ms)
+        pipeline.return_value.xadd.assert_called_once()
+        self.assertEqual(pipeline.return_value.xadd.call_args.kwargs["fields"], event)
+        pipeline.return_value.execute.assert_awaited_once()
+        self.assertTrue(app._publish_queue.empty())
+        self.assertTrue(app._latency_write_queue.empty())
+
     async def test_passthrough_waits_for_the_dedicated_and_regular_shards(self):
         cfg = AppConfig(
             service_mode="klines",

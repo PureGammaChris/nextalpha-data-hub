@@ -179,19 +179,21 @@ class App:
         passthrough_flush_task: asyncio.Task[None] | None = None
         publish_worker_task: asyncio.Task[None] | None = None
         latency_writer_task: asyncio.Task[None] | None = None
+        producers_done = asyncio.Event()
+        publishes_done = asyncio.Event()
         ws_tasks: list[asyncio.Task[None]] = []
         if self._alerts_ws is not None:
             ws_tasks.append(asyncio.create_task(self._alerts_ws.serve_until_stop(stop_event)))
         if self._klines_ws is not None:
-            ws_tasks.append(asyncio.create_task(self._klines_ws.serve_until_stop(stop_event)))
+            ws_tasks.append(asyncio.create_task(self._klines_ws.serve_until_stop(publishes_done)))
         try:
             ingest_task = asyncio.create_task(self._run_ingestion(syms))
             refresh_task = asyncio.create_task(
                 asyncio.sleep(self._cfg.binance.symbols_refresh_seconds),
             )
             heartbeat_task = asyncio.create_task(self._run_heartbeat(stop_event))
-            publish_worker_task = asyncio.create_task(self._run_publish_worker(stop_event))
-            latency_writer_task = asyncio.create_task(self._run_latency_writer(stop_event))
+            publish_worker_task = asyncio.create_task(self._run_publish_worker(producers_done))
+            latency_writer_task = asyncio.create_task(self._run_latency_writer(publishes_done))
             if self._cfg.service_mode in ("klines", "all") and not self._klines_passthrough_mode:
                 stale_flush_task = asyncio.create_task(self._run_klines_stale_flush(stop_event))
             if self._should_run_any_dedicated_major() or self._should_publish_alert_major_1m_klines():
@@ -224,8 +226,11 @@ class App:
                         await asyncio.gather(major_stale_flush_task, return_exceptions=True)
                     if passthrough_flush_task:
                         await asyncio.gather(passthrough_flush_task, return_exceptions=True)
+                    # An empty queue is final only once its producers have stopped.
+                    producers_done.set()
                     if publish_worker_task:
                         await asyncio.gather(publish_worker_task, return_exceptions=True)
+                    publishes_done.set()
                     if latency_writer_task:
                         await asyncio.gather(latency_writer_task, return_exceptions=True)
                     break
@@ -1007,6 +1012,7 @@ class App:
 
     async def _run_klines_stale_flush(self, stop: asyncio.Event) -> None:
         repair_task: asyncio.Task[None] | None = None
+        stopping = asyncio.create_task(stop.wait())
         try:
             while not stop.is_set():
                 await asyncio.sleep(1)
@@ -1026,12 +1032,17 @@ class App:
                         logger.exception("klines.batch.rest_repair.sweep_failed")
                     repair_task = None
                 if repair_task is None:
-                    repair_task = asyncio.create_task(self._try_rest_repair_for_waiting_batches(now_ms))
+                    repair_task = asyncio.create_task(self._try_rest_repair_for_waiting_batches(now_ms, stopping))
                 await self._log_full_batch_waiting(now_ms)
+            # Stop network reads, but drain any batch already handed off for publication.
+            if repair_task is not None:
+                await repair_task
         finally:
+            stopping.cancel()
             if repair_task is not None:
                 repair_task.cancel()
                 await asyncio.gather(repair_task, return_exceptions=True)
+            await asyncio.gather(stopping, return_exceptions=True)
 
     async def _flush_waited_tolerant_batches(self, now_ms: int) -> None:
         if self._klines_ws is None:
@@ -1074,7 +1085,9 @@ class App:
             )
             await self._enqueue_publish(close_time_ms=close_time_ms, rows_by_symbol=rows_by_symbol, first_ingest_ms=first_ingest_ms)
 
-    async def _try_rest_repair_for_waiting_batches(self, now_ms: int) -> None:
+    async def _try_rest_repair_for_waiting_batches(
+        self, now_ms: int, stopping: asyncio.Task[bool] | None = None,
+    ) -> None:
         if self._klines_ws is None:
             return
         if self._rest_repair_delay_ms <= 0:
@@ -1083,6 +1096,8 @@ class App:
         async with self._pending_lock:
             pending_batches = list(self._pending_by_close.items())
         for close_time_ms, rows_by_symbol in pending_batches:
+            if stopping is not None and stopping.done():
+                return
             async with self._pending_lock:
                 # A symbol refresh can create a different batch with the same close time.
                 if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
@@ -1100,11 +1115,30 @@ class App:
                     continue
                 self._rest_repairing_batches[close_time_ms] = rows_by_symbol
             try:
-                await self._repair_close_time_with_rest(close_time_ms, rows_by_symbol, wait_ms, min_required)
+                await self._repair_close_time_with_rest(close_time_ms, rows_by_symbol, wait_ms, min_required, stopping)
             finally:
                 async with self._pending_lock:
                     if self._rest_repairing_batches.get(close_time_ms) is rows_by_symbol:
                         self._rest_repairing_batches.pop(close_time_ms)
+
+    async def _fetch_repair_kline(
+        self,
+        client: httpx.AsyncClient,
+        symbol: str,
+        close_time_ms: int,
+        stopping: asyncio.Task[bool] | None,
+    ) -> ClosedKline | None:
+        request = self._binance.fetch_exact_closed_kline_rest(client, symbol, self._klines_interval, close_time_ms)
+        if stopping is None:
+            return await request
+
+        fetch = asyncio.create_task(request)
+        try:
+            await asyncio.wait((fetch, stopping), return_when=asyncio.FIRST_COMPLETED)
+            return fetch.result() if fetch.done() else None
+        finally:
+            fetch.cancel()
+            await asyncio.gather(fetch, return_exceptions=True)
 
     async def _repair_close_time_with_rest(
         self,
@@ -1112,6 +1146,7 @@ class App:
         rows_by_symbol: dict[str, dict],
         wait_ms: int,
         min_required: int,
+        stopping: asyncio.Task[bool] | None,
     ) -> None:
         async with self._pending_lock:
             if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
@@ -1146,13 +1181,10 @@ class App:
                         break
                     if symbol in rows_by_symbol:
                         continue
+                if stopping is not None and stopping.done():
+                    return
                 try:
-                    kline = await self._binance.fetch_exact_closed_kline_rest(
-                        client,
-                        symbol,
-                        self._klines_interval,
-                        close_time_ms,
-                    )
+                    kline = await self._fetch_repair_kline(client, symbol, close_time_ms, stopping)
                 except Exception as exc:
                     logger.warning(
                         "klines.batch.rest_repair.fail close_time_ms=%s symbol=%s error=%s",
