@@ -1023,7 +1023,7 @@ class App:
                 first_ingest_ms = self._pending_first_ingest_ms.get(close_time_ms)
                 if first_ingest_ms is None:
                     continue
-                min_required = max(1, math.ceil(len(self._expected_symbols) * self._min_publish_ratio))
+                min_required = self._full_batch_min_required()
                 if len(rows_by_symbol) >= min_required:
                     continue
                 wait_ms = max(0, now_ms - first_ingest_ms)
@@ -1152,7 +1152,7 @@ class App:
                     got,
                     expected_symbols,
                     got_ratio,
-                    max(1, math.ceil(expected_symbols * self._min_publish_ratio)),
+                    self._full_batch_min_required(),
                     wait_ms,
                     self._full_batch_max_wait_ms,
                     self._rest_repair_delay_ms,

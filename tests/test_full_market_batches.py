@@ -29,7 +29,7 @@ def candle(symbol: str, interval: str, close_ms: int, source: str) -> ClosedKlin
     )
 
 
-class SymbolRefreshBatchDedupTest(unittest.IsolatedAsyncioTestCase):
+class FullMarketBatchTest(unittest.IsolatedAsyncioTestCase):
     async def test_restart_ignores_backfill_for_already_published_close(self):
         initial_close_ms = HOUR_MS - 1
         next_close_ms = initial_close_ms + HOUR_MS
@@ -84,3 +84,62 @@ class SymbolRefreshBatchDedupTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(published_close, close_ms)
         self.assertEqual(set(rows), {"ADAUSDT", "SUIUSDT"})
         self.assertTrue(app._publish_queue.empty())
+
+    async def test_full_batch_repair_continues_past_the_normal_publish_ratio(self):
+        cfg = AppConfig(
+            service_mode="klines",
+            websocket=WebSocketPushConfig(
+                klines_full_batch_only=True,
+                klines_min_publish_ratio=0.5,
+                klines_rest_repair_delay_ms=100,
+            ),
+        )
+        app = App(cfg, klines_ws=AsyncMock())
+        self.addAsyncCleanup(app._latency_redis.aclose)
+        close_ms = HOUR_MS - 1
+        symbols = ["ADAUSDT", "DOTUSDT", "SUIUSDT"]
+        await app._reset_full_klines_batch_state(symbols)
+        for symbol in symbols[:2]:
+            ws_row = candle(symbol, "1h", close_ms, "ws")
+            await app._add_full_topic_kline(ws_row)
+
+        rest_row = candle("SUIUSDT", "1h", close_ms, "rest")
+        with patch.object(app._binance, "fetch_exact_closed_kline_rest", return_value=rest_row) as fetch:
+            await app._try_rest_repair_for_waiting_batches(rest_row.ingest_time_ms + 100)
+
+        fetch.assert_awaited_once()
+        _, published_close, rows, *_ = app._publish_queue.get_nowait()
+        self.assertEqual(published_close, close_ms)
+        self.assertEqual(set(rows), set(symbols))
+
+    async def test_full_batch_repair_honors_timeout_before_allowing_missing_symbols(self):
+        cfg = AppConfig(
+            service_mode="klines",
+            websocket=WebSocketPushConfig(
+                klines_full_batch_only=True,
+                klines_min_publish_ratio=0.5,
+                klines_rest_repair_delay_ms=100,
+                klines_full_batch_max_wait_ms=1_000,
+                klines_max_missing_symbols=1,
+            ),
+        )
+        app = App(cfg, klines_ws=AsyncMock())
+        self.addAsyncCleanup(app._latency_redis.aclose)
+        close_ms = HOUR_MS - 1
+        await app._reset_full_klines_batch_state(["ADAUSDT", "DOTUSDT", "ETHUSDT", "SUIUSDT"])
+        ws_row = candle("ADAUSDT", "1h", close_ms, "ws")
+        await app._add_full_topic_kline(ws_row)
+        rest_rows = {"DOTUSDT": candle("DOTUSDT", "1h", close_ms, "rest")}
+
+        async def fetch_closed(_client, symbol, _interval, _close_time_ms):
+            return rest_rows.get(symbol)
+
+        with patch.object(app._binance, "fetch_exact_closed_kline_rest", side_effect=fetch_closed):
+            await app._try_rest_repair_for_waiting_batches(ws_row.ingest_time_ms + 100)
+            self.assertTrue(app._publish_queue.empty())
+            rest_rows["ETHUSDT"] = candle("ETHUSDT", "1h", close_ms, "rest")
+            await app._try_rest_repair_for_waiting_batches(ws_row.ingest_time_ms + 1_000)
+
+        _, published_close, rows, *_ = app._publish_queue.get_nowait()
+        self.assertEqual(published_close, close_ms)
+        self.assertEqual(set(rows), {"ADAUSDT", "DOTUSDT", "ETHUSDT"})
