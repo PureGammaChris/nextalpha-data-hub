@@ -697,8 +697,13 @@ class App:
                 batch.has_ws_rows = batch.has_ws_rows or ws_count > 0
                 batch_sent_shards = len(batch.sent_shards)
                 batch_total_shards = batch.total_shards
-                batch_done = batch.has_ws_rows and batch_sent_shards == batch_total_shards and not batch.completed
-                batch.completed = batch.completed or batch_done
+                if batch.has_ws_rows and batch_sent_shards == batch_total_shards and not batch.completed:
+                    # A refresh can leave two layouts for this close in the publish queue.
+                    # Keep late rows, but only the first completion may start the ACK clock.
+                    async with self._pending_lock:
+                        batch_done = close_time_ms not in self._published_close_times
+                        self._mark_close_time_published_locked(close_time_ms)
+                        batch.completed = True
         batch_push_done_ms = int(time.time() * 1000)
         for row in payload:
             row["batch_sent_shards"] = batch_sent_shards

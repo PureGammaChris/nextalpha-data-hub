@@ -257,6 +257,50 @@ class FullMarketBatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["batch_done"] for row in rows], [True, False])
         self.assertEqual([row["batch_sent_shards"] for row in rows], [1, 1])
 
+    async def test_shard_layout_refresh_keeps_one_completion_per_close(self):
+        cfg = AppConfig(
+            service_mode="klines",
+            websocket=WebSocketPushConfig(
+                klines_passthrough_mode=True, klines_major_symbols=[], klines_ws_batch_size=1,
+            ),
+        )
+        hub = AsyncMock()
+        hub.broadcast_json.return_value = 1
+        app = App(cfg, klines_ws=hub)
+        self.addAsyncCleanup(app._latency_redis.aclose)
+        close_ms = HOUR_MS - 1
+
+        async def stream(symbols, *, interval, batch_size, stream_key):
+            closes = [close_ms] if len(symbols) == 1 else [close_ms, close_ms + HOUR_MS]
+            for close in closes:
+                for index, symbol in enumerate(symbols):
+                    yield replace(
+                        candle(symbol, interval, close, "ws"),
+                        ws_shard_id=f"{stream_key}#{index}",
+                        ws_shard_symbol_count=batch_size,
+                        ws_total_shards=len(symbols),
+                    )
+
+        stop = asyncio.Event()
+        stop.set()
+        with (
+            patch.object(app._binance, "iter_closed_klines", stream),
+            patch.object(app, "_notify_ack_summary_later", new_callable=AsyncMock),
+            patch.object(app, "_notify_kline_batch", new_callable=AsyncMock),
+        ):
+            # The first layout is still queued when the subscription changes.
+            await app._run_ingestion(["ADAUSDT"])
+            await app._run_ingestion(["ADAUSDT", "DOTUSDT"])
+            await app._run_publish_worker(stop)
+
+        rows = [call.args[0][0] for call in hub.broadcast_json.await_args_list]
+        self.assertEqual([row["batch_total_shards"] for row in rows], [1, 2, 2, 2, 2])
+        self.assertEqual([row["batch_done"] for row in rows], [True, False, False, False, True])
+        self.assertEqual(
+            [row["close_time_ms"] for row in rows if row["batch_done"]],
+            [close_ms, close_ms + HOUR_MS],
+        )
+
     async def test_passthrough_counts_rest_backfill_for_a_missing_shard(self):
         cfg = AppConfig(
             service_mode="klines",
