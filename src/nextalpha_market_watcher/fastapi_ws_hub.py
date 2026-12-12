@@ -8,6 +8,8 @@ from urllib.parse import unquote
 import orjson
 from fastapi import WebSocket
 
+from .ws_fanout import send_to_recipients
+
 logger = logging.getLogger(__name__)
 
 
@@ -27,8 +29,11 @@ class FastAPIWsHub:
         on_client_connected: Callable[[WebSocket], Awaitable[None]] | None = None,
         on_client_message: Callable[[WebSocket, str], Awaitable[None]] | None = None,
         default_topic: str | None = None,
+        send_timeout_s: float = 5.0,
     ) -> None:
         self._name = name
+        self._send_timeout_s = max(0.1, float(send_timeout_s))
+        self._broadcast_lock = asyncio.Lock()
         self._on_client_connected = on_client_connected
         self._on_client_message = on_client_message
         self._default_topic = default_topic
@@ -80,6 +85,9 @@ class FastAPIWsHub:
         if self._on_client_connected is not None:
             try:
                 await self._on_client_connected(ws)
+            except asyncio.CancelledError:
+                await self.disconnect(ws)
+                raise
             except Exception:
                 logger.exception("ws.client.bootstrap.failed name=%s", self._name)
 
@@ -145,31 +153,30 @@ class FastAPIWsHub:
 
     async def broadcast_json(self, payload: object, topic: str | None = None) -> int:
         message = orjson.dumps(payload).decode("utf-8")
-        async with self._lock:
-            if topic is None:
-                clients = tuple(self._clients)
-            else:
-                clients = tuple(
-                    ws
-                    for ws in self._clients
-                    if topic in self._client_topics.get(ws, set()) or "*" in self._client_topics.get(ws, set())
-                )
-        if not clients:
-            return 0
-
-        sent = 0
-        stale: list[WebSocket] = []
-        for ws in clients:
-            try:
-                await ws.send_text(message)
-                sent += 1
-            except Exception:
-                stale.append(ws)
-        if stale:
+        # Preserve broadcast order for subscribers shared by multiple topics.
+        async with self._broadcast_lock:
             async with self._lock:
-                for ws in stale:
-                    self._clients.discard(ws)
-        return sent
+                clients = [
+                    ws for ws, subscriptions in self._client_topics.items()
+                    if topic is None or topic in subscriptions or "*" in subscriptions
+                ]
+
+            async def send_one(ws: WebSocket) -> bool:
+                try:
+                    async with asyncio.timeout(self._send_timeout_s):
+                        await ws.send_text(message)
+                    return True
+                except Exception as exc:
+                    logger.warning("ws.client.send_failed name=%s error=%s", self._name, type(exc).__name__)
+                    await self.disconnect(ws)
+                    try:
+                        async with asyncio.timeout(1.0):
+                            await ws.close()
+                    except Exception:
+                        pass
+                    return False
+
+            return await send_to_recipients(clients, send_one)
 
     async def client_count(self, topic: str | None = None) -> int:
         async with self._lock:
