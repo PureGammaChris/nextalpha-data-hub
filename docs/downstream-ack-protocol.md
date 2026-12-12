@@ -32,7 +32,9 @@ Region consistency:
 For full-market passthrough, `batch_total_shards` includes the regular shards
 and any dedicated major-symbol shard that feeds the same topic. A shard counts
 toward `batch_sent_shards` on its first push, whether it filled or reached the
-shard timeout. The push that reaches the total carries `batch_done=true`.
+shard timeout. REST backfill rows contribute to their assigned shard with
+`source=rest`. The first push with the full shard count and at least one
+WebSocket row received for that close carries `batch_done=true`.
 
 For kline passthrough mode, downstream clients can send these websocket messages
 back to the watcher after receiving `batch_done=true` rows for a `close_time_ms`:

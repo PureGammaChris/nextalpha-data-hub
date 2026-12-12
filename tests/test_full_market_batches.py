@@ -256,3 +256,63 @@ class FullMarketBatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["symbol"] for row in rows], ["ADAUSDT", "DOTUSDT"])
         self.assertEqual([row["batch_done"] for row in rows], [True, False])
         self.assertEqual([row["batch_sent_shards"] for row in rows], [1, 1])
+
+    async def test_passthrough_counts_rest_backfill_for_a_missing_shard(self):
+        cfg = AppConfig(
+            service_mode="klines",
+            websocket=WebSocketPushConfig(
+                klines_passthrough_mode=True,
+                klines_major_symbols=["BTCUSDT"],
+                klines_ws_batch_size=1,
+            ),
+        )
+        hub = AsyncMock()
+        hub.broadcast_json.return_value = 1
+        app = App(cfg, klines_ws=hub)
+        self.addAsyncCleanup(app._latency_redis.aclose)
+        historical_close_ms = HOUR_MS - 1
+        current_close_ms = 2 * HOUR_MS - 1
+        major_buffered = asyncio.Event()
+
+        async def stream(symbols, *, interval, batch_size, stream_key):
+            self.assertEqual(batch_size, 1)
+            is_major_stream = symbols == ["BTCUSDT"]
+            if not is_major_stream:
+                await major_buffered.wait()
+            for shard_index, symbol in enumerate(symbols):
+                yield replace(candle(symbol, interval, historical_close_ms, "rest"), event_time_ms=historical_close_ms)
+                if is_major_stream:
+                    yield replace(candle(symbol, interval, current_close_ms, "rest"), event_time_ms=current_close_ms)
+                yield replace(
+                    candle(symbol, interval, current_close_ms, "ws"),
+                    ws_shard_id=f"{stream_key}#{shard_index}",
+                    ws_shard_symbol_count=1,
+                    ws_total_shards=len(symbols),
+                )
+            if is_major_stream:
+                major_buffered.set()
+
+        stop = asyncio.Event()
+        stop.set()
+        with (
+            patch.object(app._binance, "iter_closed_klines", stream),
+            patch.object(app, "_notify_ack_summary_later", new_callable=AsyncMock),
+            patch.object(app, "_notify_kline_batch", new_callable=AsyncMock),
+        ):
+            await asyncio.wait_for(app._run_ingestion(["ADAUSDT", "BTCUSDT", "DOTUSDT"]), timeout=2)
+            await app._run_publish_worker(stop)
+
+        rows = [
+            row for call in hub.broadcast_json.await_args_list if call.kwargs["topic"] == "klines.all.1h"
+            for row in call.args[0]
+        ]
+        historical = [row for row in rows if row["close_time_ms"] == historical_close_ms]
+        current = [row for row in rows if row["close_time_ms"] == current_close_ms]
+        self.assertEqual([row["source"] for row in historical], ["rest", "rest", "rest"])
+        self.assertTrue(all(not row["batch_done"] for row in historical))
+        self.assertEqual([row["symbol"] for row in current], ["BTCUSDT", "ADAUSDT", "DOTUSDT"])
+        self.assertEqual([row["source"] for row in current], ["rest", "ws", "ws"])
+        self.assertEqual(current[0]["ws_shard_id"], "")
+        self.assertEqual(current[0]["exchange_event_ms"], current_close_ms)
+        self.assertEqual([row["batch_done"] for row in current], [False, False, True])
+        self.assertEqual([row["batch_sent_shards"] for row in current], [1, 2, 3])
