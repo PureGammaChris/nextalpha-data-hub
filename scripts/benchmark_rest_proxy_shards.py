@@ -334,9 +334,10 @@ async def fetch_rest_kline(
         resp.raise_for_status()
         rows = resp.json()
         result["rows"] = len(rows) if isinstance(rows, list) else 0
-        matched_close_ms = None
-        if isinstance(rows, list):
-            matched_close_ms = kline_target.match_close_time(rows, end_time_ms, symbol_close)
+        if not isinstance(rows, list):
+            result["error"] = "unexpected_response"
+            return result
+        matched_close_ms = kline_target.match_close_time(rows, end_time_ms, symbol_close)
         result["matched_close_time_ms"] = matched_close_ms
         result["data_ok"] = matched_close_ms is not None
         if require_exact_close and end_time_ms is not None and matched_close_ms is None:

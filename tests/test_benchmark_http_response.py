@@ -10,12 +10,34 @@ BENCHMARKS = (benchmark_rest_proxy_shards, benchmark_rest_shard_latency)
 
 
 class BenchmarkResponseTests(unittest.IsolatedAsyncioTestCase):
-    async def fetch(self, benchmark, handler):
+    async def fetch(self, benchmark, handler, *, require_exact_close=True):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             return await benchmark.fetch_rest_kline(
                 client, benchmark.RequestPacer(0), "https://exchange.test",
-                "BTCUSDT", "1m", 1, 59999, True,
+                "BTCUSDT", "1m", 1, 59999, require_exact_close,
             )
+
+    async def test_relaxed_close_accepts_other_candles_but_not_error_objects(self):
+        for benchmark in BENCHMARKS:
+            for strict in (True, False):
+                with self.subTest(benchmark=benchmark.__name__, strict=strict):
+                    error = await self.fetch(
+                        benchmark, lambda _: httpx.Response(200, json={"msg": "temporarily unavailable"}),
+                        require_exact_close=strict,
+                    )
+                    self.assertTrue(error["http_ok"])
+                    self.assertFalse(error["ok"])
+                    self.assertFalse(error["data_ok"])
+                    self.assertEqual(error["error"], "unexpected_response")
+                    self.assertEqual(error["rows"], 0)
+
+                    different_close = await self.fetch(
+                        benchmark, lambda _: httpx.Response(200, json=[[60000, 1, 1, 1, 1, 1, 119999, 1]]),
+                        require_exact_close=strict,
+                    )
+                    self.assertEqual(different_close["ok"], not strict)
+                    self.assertFalse(different_close["data_ok"])
+                    self.assertEqual(different_close["rows"], 1)
 
     async def test_response_errors_keep_http_measurements(self):
         for benchmark in BENCHMARKS:
