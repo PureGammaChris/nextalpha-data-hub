@@ -74,4 +74,3 @@ Legacy fallback fields (optional when `batch_push_done_ms` is absent):
 - `downstream_integrated_ms` for `batch_integrated_ack`
 - `downstream_compute_ms` for `batch_compute_ack`
 - `downstream_order_ms` for `batch_order_ack`
-
