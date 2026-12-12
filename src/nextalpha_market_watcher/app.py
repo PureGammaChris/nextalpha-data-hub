@@ -1006,15 +1006,32 @@ class App:
             await self._enqueue_publish(close_time_ms=close_time_ms, rows_by_symbol=rows_by_symbol, first_ingest_ms=first_ingest_ms)
 
     async def _run_klines_stale_flush(self, stop: asyncio.Event) -> None:
-        while not stop.is_set():
-            await asyncio.sleep(1)
-            now_ms = int(time.time() * 1000)
-            if self._full_batch_only:
+        repair_task: asyncio.Task[None] | None = None
+        try:
+            while not stop.is_set():
+                await asyncio.sleep(1)
+                now_ms = int(time.time() * 1000)
+                if not self._full_batch_only:
+                    await self._flush_stale_batches(now_ms)
+                    continue
+                if stop.is_set():
+                    break
+
                 await self._flush_waited_tolerant_batches(now_ms)
-                await self._try_rest_repair_for_waiting_batches(now_ms)
+                # Keep timed releases running during one outstanding repair sweep.
+                if repair_task is not None and repair_task.done():
+                    try:
+                        repair_task.result()
+                    except Exception:
+                        logger.exception("klines.batch.rest_repair.sweep_failed")
+                    repair_task = None
+                if repair_task is None:
+                    repair_task = asyncio.create_task(self._try_rest_repair_for_waiting_batches(now_ms))
                 await self._log_full_batch_waiting(now_ms)
-            else:
-                await self._flush_stale_batches(now_ms)
+        finally:
+            if repair_task is not None:
+                repair_task.cancel()
+                await asyncio.gather(repair_task, return_exceptions=True)
 
     async def _flush_waited_tolerant_batches(self, now_ms: int) -> None:
         if self._klines_ws is None:

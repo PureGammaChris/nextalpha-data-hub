@@ -146,6 +146,62 @@ class FullMarketBatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(published_close, close_ms)
         self.assertEqual(set(rows), {"ADAUSDT", "DOTUSDT", "ETHUSDT"})
 
+    async def test_waited_tolerant_batch_flushes_during_slow_rest_repair(self):
+        cfg = AppConfig(
+            service_mode="klines",
+            websocket=WebSocketPushConfig(
+                klines_full_batch_only=True,
+                klines_max_missing_symbols=1,
+                klines_full_batch_max_wait_ms=1_000,
+                klines_rest_repair_delay_ms=100,
+            ),
+        )
+        app = App(cfg, klines_ws=AsyncMock())
+        self.addAsyncCleanup(app._latency_redis.aclose)
+        older_close_ms = HOUR_MS - 1
+        later_close_ms = 2 * HOUR_MS - 1
+        await app._reset_full_klines_batch_state(["ADAUSDT", "DOTUSDT", "SUIUSDT"])
+        await app._add_full_topic_kline(candle("ADAUSDT", "1h", older_close_ms, "ws"))
+        stop = asyncio.Event()
+        ticks = asyncio.Queue()
+        repair_started = asyncio.Event()
+        repair_finished = asyncio.Event()
+
+        async def wait_for_tick(_seconds):
+            await ticks.get()
+
+        async def fetch_closed(_client, _symbol, _interval, close_time_ms):
+            self.assertEqual(close_time_ms, older_close_ms)
+            repair_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                repair_finished.set()
+
+        with (
+            patch.object(asyncio, "sleep", wait_for_tick),
+            patch.object(app._binance, "fetch_exact_closed_kline_rest", side_effect=fetch_closed),
+        ):
+            flush_task = asyncio.create_task(app._run_klines_stale_flush(stop))
+            try:
+                ticks.put_nowait(None)
+                await asyncio.wait_for(repair_started.wait(), timeout=1)
+                for symbol in ("ADAUSDT", "DOTUSDT"):
+                    await app._add_full_topic_kline(candle(symbol, "1h", later_close_ms, "ws"))
+                ticks.put_nowait(None)
+                _, published_close, rows, *_ = await asyncio.wait_for(app._publish_queue.get(), timeout=1)
+                self.assertEqual(published_close, later_close_ms)
+                self.assertEqual(set(rows), {"ADAUSDT", "DOTUSDT"})
+                self.assertFalse(repair_finished.is_set())
+
+                stop.set()
+                ticks.put_nowait(None)
+                await asyncio.wait_for(flush_task, timeout=1)
+                self.assertTrue(repair_finished.is_set())
+            finally:
+                flush_task.cancel()
+                await asyncio.gather(flush_task, return_exceptions=True)
+
     async def test_passthrough_waits_for_the_dedicated_and_regular_shards(self):
         cfg = AppConfig(
             service_mode="klines",
