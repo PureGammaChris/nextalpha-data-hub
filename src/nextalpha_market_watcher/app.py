@@ -5,6 +5,7 @@ import logging
 import math
 import time
 from collections import deque
+from dataclasses import dataclass, field
 from datetime import datetime
 
 import httpx
@@ -23,6 +24,20 @@ from .notifier import Notifier
 from .ws_push import WsBroadcaster
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _PassthroughBatch:
+    total_shards: int
+    sent_shards: set[str] = field(default_factory=set)
+    has_ws_rows: bool = False
+    completed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PassthroughPush:
+    batch: _PassthroughBatch
+    shard_id: str
 
 
 class App:
@@ -105,7 +120,7 @@ class App:
         self._klines_ws_batch_size = max(1, self._cfg.websocket.klines_ws_batch_size)
         self._klines_passthrough_mode = bool(self._cfg.websocket.klines_passthrough_mode)
         self._rest_repair_delay_ms = self._resolve_rest_repair_delay_ms(self._klines_interval)
-        self._rest_repairing_close_times: set[int] = set()
+        self._rest_repairing_batches: dict[int, dict[str, dict]] = {}
         self._log_full_missing_symbols = self._cfg.websocket.klines_log_full_missing_symbols
         self._pending_latency: dict[tuple[str, str], LatencyEvent] = {}
         self._pending_latency_lock = asyncio.Lock()
@@ -126,12 +141,13 @@ class App:
         self._ack_notify_scheduled: set[tuple[str, int]] = set()
         self._batch_summary_by_close: dict[tuple[str, int], dict[str, str | int]] = {}
         self._batch_metric_values_by_close: dict[tuple[str, int], dict[str, int | list[int] | dict | str]] = {}
-        self._passthrough_shards_sent_by_close: dict[int, set[str]] = {}
-        self._passthrough_total_shards_by_close: dict[int, int] = {}
+        self._passthrough_total_shards = 0
+        self._passthrough_shards_by_symbol: dict[tuple[str, str], tuple[str, int]] = {}
+        self._passthrough_batches_by_close: dict[int, _PassthroughBatch] = {}
         self._batch_done_publish_ms_by_close: dict[tuple[str, int], int] = {}
-        self._publish_queue: asyncio.Queue[tuple[str, int, dict[str, dict], int | None, bool, bool]] = asyncio.Queue(
-            maxsize=4096,
-        )
+        self._publish_queue: asyncio.Queue[
+            tuple[str, int, dict[str, dict], int | None, bool, bool, _PassthroughPush | None]
+        ] = asyncio.Queue(maxsize=4096)
         self._latency_write_queue: asyncio.Queue[dict[str, str]] = asyncio.Queue(maxsize=200_000)
         self._passthrough_shard_lock = asyncio.Lock()
         self._passthrough_shard_buffers: dict[tuple[int, str], dict[str, dict]] = {}
@@ -163,19 +179,21 @@ class App:
         passthrough_flush_task: asyncio.Task[None] | None = None
         publish_worker_task: asyncio.Task[None] | None = None
         latency_writer_task: asyncio.Task[None] | None = None
+        producers_done = asyncio.Event()
+        publishes_done = asyncio.Event()
         ws_tasks: list[asyncio.Task[None]] = []
         if self._alerts_ws is not None:
             ws_tasks.append(asyncio.create_task(self._alerts_ws.serve_until_stop(stop_event)))
         if self._klines_ws is not None:
-            ws_tasks.append(asyncio.create_task(self._klines_ws.serve_until_stop(stop_event)))
+            ws_tasks.append(asyncio.create_task(self._klines_ws.serve_until_stop(publishes_done)))
         try:
             ingest_task = asyncio.create_task(self._run_ingestion(syms))
             refresh_task = asyncio.create_task(
                 asyncio.sleep(self._cfg.binance.symbols_refresh_seconds),
             )
             heartbeat_task = asyncio.create_task(self._run_heartbeat(stop_event))
-            publish_worker_task = asyncio.create_task(self._run_publish_worker(stop_event))
-            latency_writer_task = asyncio.create_task(self._run_latency_writer(stop_event))
+            publish_worker_task = asyncio.create_task(self._run_publish_worker(producers_done))
+            latency_writer_task = asyncio.create_task(self._run_latency_writer(publishes_done))
             if self._cfg.service_mode in ("klines", "all") and not self._klines_passthrough_mode:
                 stale_flush_task = asyncio.create_task(self._run_klines_stale_flush(stop_event))
             if self._should_run_any_dedicated_major() or self._should_publish_alert_major_1m_klines():
@@ -208,8 +226,11 @@ class App:
                         await asyncio.gather(major_stale_flush_task, return_exceptions=True)
                     if passthrough_flush_task:
                         await asyncio.gather(passthrough_flush_task, return_exceptions=True)
+                    # An empty queue is final only once its producers have stopped.
+                    producers_done.set()
                     if publish_worker_task:
                         await asyncio.gather(publish_worker_task, return_exceptions=True)
+                    publishes_done.set()
                     if latency_writer_task:
                         await asyncio.gather(latency_writer_task, return_exceptions=True)
                     break
@@ -265,14 +286,22 @@ class App:
         if self._cfg.service_mode in ("klines", "all"):
             await self._reset_full_klines_batch_state(symbols)
             primary_symbols = self._primary_klines_symbols(symbols)
+            major_symbols = self._available_major_symbols(symbols)
+            run_major_1h = bool(major_symbols) and self._should_run_dedicated_major_1h()
+            mirror_major_1h = (
+                run_major_1h
+                and self._major_1h_interval == self._klines_interval
+                and (not self._klines_passthrough_mode or self._exclude_major_symbols)
+            )
+            if self._klines_passthrough_mode:
+                self._plan_passthrough_shards(primary_symbols, major_symbols if mirror_major_1h else [])
             if primary_symbols:
                 tasks.append(asyncio.create_task(self._run_1h_publish(primary_symbols)))
             else:
                 logger.warning("klines.primary.disabled reason=no_matching_symbols")
-            major_symbols = self._available_major_symbols(symbols)
             if self._major_symbol_set and not major_symbols:
                 logger.warning("klines.major.disabled reason=no_matching_symbols")
-            if major_symbols and self._should_run_dedicated_major_1h():
+            if run_major_1h:
                 tasks.append(
                     asyncio.create_task(
                         self._run_major_interval_publish(
@@ -280,7 +309,7 @@ class App:
                             interval=self._major_1h_interval,
                             topic=self._major_1h_topic,
                             stream_key=self._major_1h_stream_key,
-                            mirror_to_all_topic=self._major_1h_interval == self._klines_interval,
+                            mirror_to_all_topic=mirror_major_1h,
                         ),
                     ),
                 )
@@ -441,18 +470,32 @@ class App:
 
     async def _reset_full_klines_batch_state(self, symbols: list[str]) -> None:
         async with self._pending_lock:
+            # Retain published closes so backfill after a symbol refresh stays idempotent.
             self._expected_symbols = set(symbols)
             self._pending_by_close.clear()
             self._pending_has_ws.clear()
             self._pending_first_ingest_ms.clear()
-            self._published_close_times.clear()
-            self._published_close_order.clear()
-            self._rest_repairing_close_times.clear()
+            self._rest_repairing_batches.clear()
         async with self._passthrough_shard_lock:
             self._passthrough_shard_buffers.clear()
             self._passthrough_shard_meta.clear()
-            self._passthrough_shards_sent_by_close.clear()
-            self._passthrough_total_shards_by_close.clear()
+            self._passthrough_shards_by_symbol.clear()
+            self._passthrough_batches_by_close.clear()
+
+    def _plan_passthrough_shards(self, primary_symbols: list[str], major_symbols: list[str]) -> None:
+        primary_batches = self._binance._build_symbol_batches(
+            primary_symbols, self._klines_interval, self._klines_ws_batch_size,
+        )
+        streams = {self._klines_stream_key: primary_batches}
+        if major_symbols:
+            streams[self._major_1h_stream_key] = [major_symbols]
+        self._passthrough_total_shards = sum(len(batches) for batches in streams.values())
+        self._passthrough_shards_by_symbol = {
+            (stream_key, symbol): (f"{stream_key}#{index}", len(batch))
+            for stream_key, batches in streams.items()
+            for index, batch in enumerate(batches)
+            for symbol in batch
+        }
 
     def _full_batch_min_required(self) -> int:
         expected_symbols = len(self._expected_symbols)
@@ -485,34 +528,50 @@ class App:
     def _passthrough_row_dict(self, kline: ClosedKline) -> dict:
         return self._kline_row_dict(kline)
 
-    async def _passthrough_buffer_add(self, kline: ClosedKline) -> None:
+    def _passthrough_batch_for_close_locked(self, close_time_ms: int) -> _PassthroughBatch:
+        batch = self._passthrough_batches_by_close.get(close_time_ms)
+        if batch is None:
+            if len(self._passthrough_batches_by_close) >= self._published_close_max:
+                oldest = next(iter(self._passthrough_batches_by_close))
+                del self._passthrough_batches_by_close[oldest]
+            batch = _PassthroughBatch(self._passthrough_total_shards)
+            self._passthrough_batches_by_close[close_time_ms] = batch
+        return batch
+
+    async def _passthrough_buffer_add(self, kline: ClosedKline, stream_key: str) -> None:
         row = self._passthrough_row_dict(kline)
-        if kline.ws_shard_symbol_count <= 0 or not kline.ws_shard_id:
+        shard_id = kline.ws_shard_id
+        shard_size = kline.ws_shard_symbol_count
+        if kline.source == "rest":
+            # Use the assigned shard for batching while keeping REST provenance on the wire.
+            shard_id, shard_size = self._passthrough_shards_by_symbol.get((stream_key, kline.symbol), ("", 0))
+        if shard_size <= 0 or not shard_id:
             await self._enqueue_publish(kline.close_time_ms, {kline.symbol: row}, kline.ingest_time_ms)
             return
-        key = (kline.close_time_ms, kline.ws_shard_id)
-        maybe_flush: tuple[int, dict[str, dict], int | None] | None = None
+        key = (kline.close_time_ms, shard_id)
+        maybe_flush: tuple[dict[str, dict], int, _PassthroughBatch] | None = None
         async with self._passthrough_shard_lock:
             buf = self._passthrough_shard_buffers.setdefault(key, {})
             buf[kline.symbol] = row
             meta = self._passthrough_shard_meta.setdefault(
                 key,
-                [kline.ws_shard_symbol_count, int(time.time() * 1000), kline.ingest_time_ms],
+                [shard_size, int(time.time() * 1000), kline.ingest_time_ms],
             )
             meta[2] = min(meta[2], kline.ingest_time_ms)
             if len(buf) >= meta[0]:
-                maybe_flush = (key[0], dict(buf), meta[2])
+                batch = self._passthrough_batch_for_close_locked(key[0])
+                maybe_flush = (dict(buf), meta[2], batch)
                 del self._passthrough_shard_buffers[key]
                 del self._passthrough_shard_meta[key]
         if maybe_flush is not None:
-            close_ms, rows, first_ingest = maybe_flush
-            await self._enqueue_publish(close_ms, rows, first_ingest)
+            rows, first_ingest, batch = maybe_flush
+            await self._enqueue_publish(key[0], rows, first_ingest, passthrough_push=_PassthroughPush(batch, shard_id))
 
     async def _run_passthrough_shard_flush(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             await asyncio.sleep(0.05)
             now_ms = int(time.time() * 1000)
-            flush_items: list[tuple[int, dict[str, dict], int | None]] = []
+            flush_items: list[tuple[int, dict[str, dict], int, _PassthroughPush]] = []
             async with self._passthrough_shard_lock:
                 for key in list(self._passthrough_shard_buffers.keys()):
                     buf = self._passthrough_shard_buffers.get(key)
@@ -523,11 +582,12 @@ class App:
                         continue
                     _exp, first_wall, min_ingest = meta
                     if now_ms - first_wall >= self._passthrough_shard_max_wait_ms:
-                        flush_items.append((key[0], dict(buf), min_ingest))
+                        batch = self._passthrough_batch_for_close_locked(key[0])
+                        flush_items.append((key[0], dict(buf), min_ingest, _PassthroughPush(batch, key[1])))
                         del self._passthrough_shard_buffers[key]
                         del self._passthrough_shard_meta[key]
-            for close_ms, rows, first_ingest in flush_items:
-                await self._enqueue_publish(close_ms, rows, first_ingest)
+            for close_ms, rows, first_ingest, push in flush_items:
+                await self._enqueue_publish(close_ms, rows, first_ingest, passthrough_push=push)
 
     async def _run_1h_publish(self, symbols: list[str]) -> None:
         if self._klines_ws is None:
@@ -578,11 +638,11 @@ class App:
                 first_ingest_ms=pending_first.get(close_time_ms),
             )
 
-    async def _add_full_topic_kline(self, kline: ClosedKline) -> None:
+    async def _add_full_topic_kline(self, kline: ClosedKline, *, stream_key: str | None = None) -> None:
         if self._klines_ws is None:
             return
         if self._klines_passthrough_mode:
-            await self._passthrough_buffer_add(kline)
+            await self._passthrough_buffer_add(kline, stream_key or self._klines_stream_key)
             return
 
         complete_rows: dict[str, dict] | None = None
@@ -618,6 +678,7 @@ class App:
         notify_summary: bool = True,
         track_latency: bool = True,
         publish_derived: bool = True,
+        passthrough_push: _PassthroughPush | None = None,
     ) -> None:
         if not rows_by_symbol or self._klines_ws is None:
             return
@@ -627,43 +688,40 @@ class App:
         if track_latency:
             await self._record_published_latency_state(payload, topic, send_ack_summary=notify_summary)
         await self._remember_recent_payload(topic, payload)
-        batch_done = False
-        batch_sent_shards = 0
-        batch_total_shards = 0
-        if topic == self._klines_all_topic and self._klines_passthrough_mode and payload:
-            shard_id = str(payload[0].get("ws_shard_id") or "")
-            if shard_id:
-                total_from_payload = int(payload[0].get("ws_total_shards") or 0)
-                sent = self._passthrough_shards_sent_by_close.setdefault(close_time_ms, set())
-                sent.add(shard_id)
-                total = self._passthrough_total_shards_by_close.get(close_time_ms, 0)
-                total = max(total, total_from_payload)
-                self._passthrough_total_shards_by_close[close_time_ms] = total
-                batch_sent_shards = len(sent)
-                batch_total_shards = total
-                batch_done = total > 0 and batch_sent_shards >= total
-            for row in payload:
-                row["batch_sent_shards"] = batch_sent_shards
-                row["batch_total_shards"] = batch_total_shards
-                row["batch_done"] = batch_done
-        elif payload:
-            # 聚合模式：一次 flush 即整批对外推送，便于下游 batch_ack 对齐 batch_push_done_ms
-            batch_done = True
-            batch_sent_shards = 1
-            batch_total_shards = 1
-            for row in payload:
-                row["batch_sent_shards"] = batch_sent_shards
-                row["batch_total_shards"] = batch_total_shards
-                row["batch_done"] = True
+        ws_count = sum(1 for row in payload if row.get("source") == "ws")
+        batch_done = True
+        batch_sent_shards = 1
+        batch_total_shards = 1
+        if topic == self._klines_all_topic and self._klines_passthrough_mode:
+            batch_done = False
+            batch_sent_shards = 0
+            batch_total_shards = 0
+            if passthrough_push is not None:
+                batch = passthrough_push.batch
+                batch.sent_shards.add(passthrough_push.shard_id)
+                batch.has_ws_rows = batch.has_ws_rows or ws_count > 0
+                batch_sent_shards = len(batch.sent_shards)
+                batch_total_shards = batch.total_shards
+                if batch.has_ws_rows and batch_sent_shards == batch_total_shards and not batch.completed:
+                    # A refresh can leave two layouts for this close in the publish queue.
+                    # Keep late rows, but only the first completion may start the ACK clock.
+                    async with self._pending_lock:
+                        batch_done = close_time_ms not in self._published_close_times
+                        self._mark_close_time_published_locked(close_time_ms)
+                        batch.completed = True
         batch_push_done_ms = int(time.time() * 1000)
         for row in payload:
+            row["batch_sent_shards"] = batch_sent_shards
+            row["batch_total_shards"] = batch_total_shards
+            row["batch_done"] = batch_done
             row["batch_push_done_ms"] = batch_push_done_ms
+        # Clients can ACK while the broadcast is still sending to other clients.
+        if batch_done:
+            self._batch_done_publish_ms_by_close[(topic, close_time_ms)] = batch_push_done_ms
         pushed_clients = await self._klines_ws.broadcast_json(payload, topic=topic)
         if track_latency:
             self._enqueue_latency_events(self._build_published_latency_events(payload, topic))
         push_done_ms = int(time.time() * 1000)
-        if batch_done:
-            self._batch_done_publish_ms_by_close[(topic, close_time_ms)] = batch_push_done_ms
         service_to_client_no_ack_ms = max(0, push_done_ms - publish_ms)
         if pushed_clients > 0:
             self._push_1h += pushed_clients * len(payload)
@@ -684,15 +742,14 @@ class App:
             got_ratio = (got_symbols / expected_symbols) if expected_symbols > 0 else 0.0
             missing_list = sorted((expected_symbol_set or set()) - set(rows_by_symbol.keys()))
         missing_sample = ",".join(missing_list[:20]) if missing_list else "-"
-        ws_count = sum(1 for row in payload if row.get("source") == "ws")
         rest_count = len(payload) - ws_count
         full_batch_wait_ms = None
         if first_ingest_ms is not None:
             full_batch_wait_ms = max(0, publish_ms - first_ingest_ms)
-        min_required_for_log = 1 if self._klines_passthrough_mode else max(
-            1,
-            math.ceil(expected_symbols * self._min_publish_ratio),
-        )
+        if topic == self._klines_all_topic:
+            min_required_for_log = 1 if self._klines_passthrough_mode else self._full_batch_min_required()
+        else:
+            min_required_for_log = max(1, expected_symbols)
         logger.info(
             "klines.batch.published topic=%s close_time_ms=%s batch_size=%s got_symbols=%s expected_symbols=%s got_ratio=%.3f ws_count=%s rest_count=%s min_required=%s missing_symbols=%s missing_sample=%s full_batch_wait_ms=%s full_batch_only=%s min_publish_ratio=%.3f pushed_clients=%s pushed_rows_total=%s",
             topic,
@@ -829,7 +886,7 @@ class App:
                     track_latency=True,
                 )
             if mirror_to_all_topic:
-                await self._add_full_topic_kline(kline)
+                await self._add_full_topic_kline(kline, stream_key=stream_key)
 
     async def _add_major_topic_kline(
         self,
@@ -954,15 +1011,38 @@ class App:
             await self._enqueue_publish(close_time_ms=close_time_ms, rows_by_symbol=rows_by_symbol, first_ingest_ms=first_ingest_ms)
 
     async def _run_klines_stale_flush(self, stop: asyncio.Event) -> None:
-        while not stop.is_set():
-            await asyncio.sleep(1)
-            now_ms = int(time.time() * 1000)
-            if self._full_batch_only:
+        repair_task: asyncio.Task[None] | None = None
+        stopping = asyncio.create_task(stop.wait())
+        try:
+            while not stop.is_set():
+                await asyncio.sleep(1)
+                now_ms = int(time.time() * 1000)
+                if not self._full_batch_only:
+                    await self._flush_stale_batches(now_ms)
+                    continue
+                if stop.is_set():
+                    break
+
                 await self._flush_waited_tolerant_batches(now_ms)
-                await self._try_rest_repair_for_waiting_batches(now_ms)
+                # Keep timed releases running during one outstanding repair sweep.
+                if repair_task is not None and repair_task.done():
+                    try:
+                        repair_task.result()
+                    except Exception:
+                        logger.exception("klines.batch.rest_repair.sweep_failed")
+                    repair_task = None
+                if repair_task is None:
+                    repair_task = asyncio.create_task(self._try_rest_repair_for_waiting_batches(now_ms, stopping))
                 await self._log_full_batch_waiting(now_ms)
-            else:
-                await self._flush_stale_batches(now_ms)
+            # Stop network reads, but drain any batch already handed off for publication.
+            if repair_task is not None:
+                await repair_task
+        finally:
+            stopping.cancel()
+            if repair_task is not None:
+                repair_task.cancel()
+                await asyncio.gather(repair_task, return_exceptions=True)
+            await asyncio.gather(stopping, return_exceptions=True)
 
     async def _flush_waited_tolerant_batches(self, now_ms: int) -> None:
         if self._klines_ws is None:
@@ -1005,46 +1085,77 @@ class App:
             )
             await self._enqueue_publish(close_time_ms=close_time_ms, rows_by_symbol=rows_by_symbol, first_ingest_ms=first_ingest_ms)
 
-    async def _try_rest_repair_for_waiting_batches(self, now_ms: int) -> None:
+    async def _try_rest_repair_for_waiting_batches(
+        self, now_ms: int, stopping: asyncio.Task[bool] | None = None,
+    ) -> None:
         if self._klines_ws is None:
             return
         if self._rest_repair_delay_ms <= 0:
             return
 
-        min_required = max(1, math.ceil(len(self._expected_symbols) * self._min_publish_ratio))
-        repair_targets: list[tuple[int, int]] = []
         async with self._pending_lock:
-            for close_time_ms, rows_by_symbol in self._pending_by_close.items():
-                if close_time_ms in self._rest_repairing_close_times:
+            pending_batches = list(self._pending_by_close.items())
+        for close_time_ms, rows_by_symbol in pending_batches:
+            if stopping is not None and stopping.done():
+                return
+            async with self._pending_lock:
+                # A symbol refresh can create a different batch with the same close time.
+                if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
+                    continue
+                if close_time_ms in self._rest_repairing_batches:
                     continue
                 first_ingest_ms = self._pending_first_ingest_ms.get(close_time_ms)
                 if first_ingest_ms is None:
                     continue
+                min_required = self._full_batch_min_required()
                 if len(rows_by_symbol) >= min_required:
                     continue
                 wait_ms = max(0, now_ms - first_ingest_ms)
                 if wait_ms < self._rest_repair_delay_ms:
                     continue
-                self._rest_repairing_close_times.add(close_time_ms)
-                repair_targets.append((close_time_ms, wait_ms))
-
-        for close_time_ms, wait_ms in repair_targets:
+                self._rest_repairing_batches[close_time_ms] = rows_by_symbol
             try:
-                await self._repair_close_time_with_rest(close_time_ms, wait_ms, min_required)
+                await self._repair_close_time_with_rest(close_time_ms, rows_by_symbol, wait_ms, min_required, stopping)
             finally:
                 async with self._pending_lock:
-                    self._rest_repairing_close_times.discard(close_time_ms)
+                    if self._rest_repairing_batches.get(close_time_ms) is rows_by_symbol:
+                        self._rest_repairing_batches.pop(close_time_ms)
 
-    async def _repair_close_time_with_rest(self, close_time_ms: int, wait_ms: int, min_required: int) -> None:
+    async def _fetch_repair_kline(
+        self,
+        client: httpx.AsyncClient,
+        symbol: str,
+        close_time_ms: int,
+        stopping: asyncio.Task[bool] | None,
+    ) -> ClosedKline | None:
+        request = self._binance.fetch_exact_closed_kline_rest(client, symbol, self._klines_interval, close_time_ms)
+        if stopping is None:
+            return await request
+
+        fetch = asyncio.create_task(request)
+        try:
+            await asyncio.wait((fetch, stopping), return_when=asyncio.FIRST_COMPLETED)
+            return fetch.result() if fetch.done() else None
+        finally:
+            fetch.cancel()
+            await asyncio.gather(fetch, return_exceptions=True)
+
+    async def _repair_close_time_with_rest(
+        self,
+        close_time_ms: int,
+        rows_by_symbol: dict[str, dict],
+        wait_ms: int,
+        min_required: int,
+        stopping: asyncio.Task[bool] | None,
+    ) -> None:
         async with self._pending_lock:
-            rows_by_symbol = self._pending_by_close.get(close_time_ms)
-            if not rows_by_symbol:
+            if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
                 return
-            missing_symbols = sorted(self._expected_symbols - set(rows_by_symbol.keys()))
+            missing_symbols = sorted(self._expected_symbols.difference(rows_by_symbol))
+            expected_symbols = len(self._expected_symbols)
             first_ingest_ms = self._pending_first_ingest_ms.get(close_time_ms)
         if not missing_symbols:
             return
-        expected_symbols = len(self._expected_symbols)
         publish_required = min_required
         if self._max_missing_symbols > 0 and wait_ms >= self._full_batch_max_wait_ms:
             tolerant_required = max(1, expected_symbols - self._max_missing_symbols)
@@ -1064,20 +1175,16 @@ class App:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
             for symbol in missing_symbols:
                 async with self._pending_lock:
-                    rows_now = self._pending_by_close.get(close_time_ms)
-                    if not rows_now:
+                    if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
                         return
-                    if len(rows_now) >= publish_required:
+                    if len(rows_by_symbol) >= publish_required:
                         break
-                    if symbol in rows_now:
+                    if symbol in rows_by_symbol:
                         continue
+                if stopping is not None and stopping.done():
+                    return
                 try:
-                    kline = await self._binance.fetch_exact_closed_kline_rest(
-                        client,
-                        symbol,
-                        self._klines_interval,
-                        close_time_ms,
-                    )
+                    kline = await self._fetch_repair_kline(client, symbol, close_time_ms, stopping)
                 except Exception as exc:
                     logger.warning(
                         "klines.batch.rest_repair.fail close_time_ms=%s symbol=%s error=%s",
@@ -1088,24 +1195,24 @@ class App:
                     continue
                 if kline is None:
                     continue
-                self._ingest_1h += 1
-                got_after_repair = 0
                 async with self._pending_lock:
-                    rows_now = self._pending_by_close.get(close_time_ms)
-                    if rows_now is None or symbol in rows_now:
+                    if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
+                        return
+                    self._ingest_1h += 1
+                    if symbol in rows_by_symbol:
                         continue
-                    rows_now[symbol] = self._kline_row_dict(kline)
-                    got_after_repair = len(rows_now)
-                repaired += 1
-                if got_after_repair >= publish_required:
-                    break
+                    rows_by_symbol[symbol] = self._kline_row_dict(kline)
+                    repaired += 1
+                    if len(rows_by_symbol) >= publish_required:
+                        break
 
         maybe_flush_rows: dict[str, dict] | None = None
         async with self._pending_lock:
-            rows_now = self._pending_by_close.get(close_time_ms, {})
-            got = len(rows_now)
+            if self._pending_by_close.get(close_time_ms) is not rows_by_symbol:
+                return
+            got = len(rows_by_symbol)
             if got >= publish_required:
-                maybe_flush_rows = self._pending_by_close.pop(close_time_ms, {})
+                maybe_flush_rows = self._pending_by_close.pop(close_time_ms)
                 self._pending_has_ws.pop(close_time_ms, None)
                 first_ingest_ms = self._pending_first_ingest_ms.pop(close_time_ms, first_ingest_ms)
                 self._mark_close_time_published_locked(close_time_ms)
@@ -1146,7 +1253,7 @@ class App:
                     got,
                     expected_symbols,
                     got_ratio,
-                    max(1, math.ceil(expected_symbols * self._min_publish_ratio)),
+                    self._full_batch_min_required(),
                     wait_ms,
                     self._full_batch_max_wait_ms,
                     self._rest_repair_delay_ms,
@@ -1244,7 +1351,14 @@ class App:
                 break
         logger.info("ws.client.replay name=klines topics=%s replayed=%s", sorted(topics), sent)
 
-    async def _enqueue_publish(self, close_time_ms: int, rows_by_symbol: dict[str, dict], first_ingest_ms: int | None) -> None:
+    async def _enqueue_publish(
+        self,
+        close_time_ms: int,
+        rows_by_symbol: dict[str, dict],
+        first_ingest_ms: int | None,
+        *,
+        passthrough_push: _PassthroughPush | None = None,
+    ) -> None:
         await self._enqueue_topic_publish(
             self._klines_all_topic,
             close_time_ms,
@@ -1252,6 +1366,7 @@ class App:
             first_ingest_ms,
             notify_summary=True,
             track_latency=True,
+            passthrough_push=passthrough_push,
         )
 
     async def _enqueue_topic_publish(
@@ -1262,11 +1377,12 @@ class App:
         first_ingest_ms: int | None,
         notify_summary: bool,
         track_latency: bool,
+        passthrough_push: _PassthroughPush | None = None,
     ) -> None:
         if not rows_by_symbol:
             return
         await self._publish_queue.put(
-            (topic, close_time_ms, rows_by_symbol, first_ingest_ms, notify_summary, track_latency),
+            (topic, close_time_ms, rows_by_symbol, first_ingest_ms, notify_summary, track_latency, passthrough_push),
         )
 
     async def _run_publish_worker(self, stop: asyncio.Event) -> None:
@@ -1274,9 +1390,9 @@ class App:
             if stop.is_set() and self._publish_queue.empty():
                 break
             try:
-                topic, close_time_ms, rows_by_symbol, first_ingest_ms, notify_summary, track_latency = (
-                    await asyncio.wait_for(self._publish_queue.get(), timeout=0.5)
-                )
+                (
+                    topic, close_time_ms, rows_by_symbol, first_ingest_ms, notify_summary, track_latency, passthrough_push,
+                ) = await asyncio.wait_for(self._publish_queue.get(), timeout=0.5)
             except TimeoutError:
                 continue
             try:
@@ -1287,6 +1403,7 @@ class App:
                     first_ingest_ms,
                     notify_summary=notify_summary,
                     track_latency=track_latency,
+                    passthrough_push=passthrough_push,
                 )
             except Exception:
                 logger.exception("klines.publish_worker.failed topic=%s close_time_ms=%s", topic, close_time_ms)
@@ -1336,6 +1453,7 @@ class App:
                 while len(self._pending_latency) >= cap:
                     drop = next(iter(self._pending_latency))
                     self._pending_latency.pop(drop, None)
+                    self._event_close_time.pop(drop, None)
                 event_key = (topic, event_id)
                 self._pending_latency[event_key] = ev
                 if close_time_ms > 0:
@@ -1973,12 +2091,9 @@ class App:
         topic, close_time_ms = batch_key
         expected = self._ack_expected_by_close.get(batch_key, 0)
         values = self._ack_service_to_downstream_by_close.get(batch_key, [])
-        ingest_to_downstream_values = self._ack_ingest_to_downstream_by_close.get(batch_key, [])
         batch_done_to_ack_values = self._batch_done_to_ack_by_close.get(batch_key, [])
-        batch_done_to_integrated_ack_values = self._batch_done_to_integrated_ack_by_close.get(batch_key, [])
         batch_done_to_compute_ack_values = self._batch_done_to_compute_ack_by_close.get(batch_key, [])
         batch_done_to_order_ack_values = self._batch_done_to_order_ack_by_close.get(batch_key, [])
-        ack_clients = len(self._ack_clients_by_close.get(batch_key, set()))
         batch_ack_clients = len(self._batch_ack_clients_by_close.get(batch_key, set()))
         batch_integrated_ack_clients = len(self._batch_integrated_ack_clients_by_close.get(batch_key, set()))
         batch_compute_ack_clients = len(self._batch_compute_ack_clients_by_close.get(batch_key, set()))
@@ -2051,8 +2166,6 @@ class App:
             self._batch_order_ack_clients_by_close.pop(batch_key, None)
             self._batch_summary_by_close.pop(batch_key, None)
             self._batch_metric_values_by_close.pop(batch_key, None)
-            self._passthrough_shards_sent_by_close.pop(close_time_ms, None)
-            self._passthrough_total_shards_by_close.pop(close_time_ms, None)
             self._batch_done_publish_ms_by_close.pop(batch_key, None)
             self._ack_notify_scheduled.discard(batch_key)
 
