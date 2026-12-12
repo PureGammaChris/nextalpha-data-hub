@@ -283,7 +283,11 @@ class App:
             primary_symbols = self._primary_klines_symbols(symbols)
             major_symbols = self._available_major_symbols(symbols)
             run_major_1h = bool(major_symbols) and self._should_run_dedicated_major_1h()
-            mirror_major_1h = run_major_1h and self._major_1h_interval == self._klines_interval
+            mirror_major_1h = (
+                run_major_1h
+                and self._major_1h_interval == self._klines_interval
+                and (not self._klines_passthrough_mode or self._exclude_major_symbols)
+            )
             if self._klines_passthrough_mode:
                 self._plan_passthrough_shards(primary_symbols, major_symbols if mirror_major_1h else [])
             if primary_symbols:
