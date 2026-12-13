@@ -2302,7 +2302,12 @@ class App:
 
     async def _run_heartbeat(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
-            await asyncio.sleep(15)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=15)
+            except TimeoutError:
+                pass
+            else:
+                return
             alerts_clients = await self._alerts_ws.client_count() if self._alerts_ws is not None else 0
             klines_clients = await self._klines_ws.client_count() if self._klines_ws is not None else 0
             all_topic_clients = (

@@ -263,6 +263,8 @@ class FullMarketBatchTest(unittest.IsolatedAsyncioTestCase):
         close_ms = HOUR_MS - 1
         event = {"close_time_ms": str(close_ms)}
         stages = []
+        heartbeat_started = asyncio.Event()
+        run_heartbeat = app._run_heartbeat
 
         async def serve(done):
             await done.wait()
@@ -271,7 +273,13 @@ class FullMarketBatchTest(unittest.IsolatedAsyncioTestCase):
         ws.serve_until_stop.side_effect = serve
 
         async def ingest(_symbols):
+            await heartbeat_started.wait()
+            stop.set()
             await asyncio.Event().wait()
+
+        async def heartbeat(stopping):
+            heartbeat_started.set()
+            await run_heartbeat(stopping)
 
         async def finish_batch(_stop):
             await stop.wait()
@@ -285,7 +293,7 @@ class FullMarketBatchTest(unittest.IsolatedAsyncioTestCase):
             patch("nextalpha_market_watcher.app.start_metrics_server"),
             patch.object(app._binance, "fetch_symbols", return_value=["ADAUSDT"]),
             patch.object(app, "_run_ingestion", ingest),
-            patch.object(app, "_run_heartbeat", side_effect=lambda _stop: stop.set()),
+            patch.object(app, "_run_heartbeat", heartbeat),
             patch.object(app, "_run_klines_stale_flush", finish_batch),
             patch.object(app, "_flush_close_time", side_effect=publish) as flush,
             patch.object(app._latency_redis, "pipeline") as pipeline,
