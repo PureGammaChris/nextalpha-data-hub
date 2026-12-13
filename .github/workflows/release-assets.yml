@@ -1,0 +1,31 @@
+name: Verify and attach v0.1.1-rc.1 packages
+on:
+  push:
+    branches: ['dist/nextalpha-v0.1.1-rc.1']
+permissions:
+  contents: write
+jobs:
+  attach:
+    if: github.repository == 'PureGammaChris/nextalpha-data-hub'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify release packages against the reviewed manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "68027baf5b9f05277a489c4ea526def19369d0f7"
+          cd .release
+          echo '10242968b27f7a380dfeedda3ac3150eb9aeabb58123075949dd328c05de4afa  SHA256SUMS' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+      - name: Attach verified files to the release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view v0.1.1-rc.1 --json isDraft --jq .isDraft)" = true
+          gh release upload v0.1.1-rc.1 .release/nextalpha_market_watcher-0.1.1rc1-py3-none-any.whl .release/nextalpha_market_watcher-0.1.1rc1.tar.gz .release/config.example.yaml .release/SHA256SUMS
