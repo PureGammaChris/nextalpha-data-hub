@@ -8,3 +8,8 @@ logs/
 logs
 logs/*
 .env
+config.local.yaml
+.DS_Store
+*.egg-info/
+build/
+dist/

@@ -6,6 +6,7 @@ import signal
 
 import uvicorn
 
+from . import __version__
 from .app import App
 from .config import AppConfig, load_config
 from .fastapi_server import create_app
@@ -30,6 +31,7 @@ async def _run_with_signals(cfg: AppConfig) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Nextalpha market watcher")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     run_parser = sub.add_parser("run", help="Run watcher service")
