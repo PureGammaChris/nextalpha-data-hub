@@ -901,7 +901,7 @@ async def consume_interval(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Log Binance WSS closed-kline vs REST reconciliation snapshots.")
-    parser.add_argument("--intervals", default="1m,1h", help="Comma separated intervals to monitor.")
+    parser.add_argument("--intervals", default="1m,1h", help="Comma separated intervals (1m = minute, 1M = month).")
     parser.add_argument("--major-symbols", default=DEFAULT_MAJOR_SYMBOLS)
     parser.add_argument("--symbols-1m", default="majors", help="'majors', 'all', or comma separated symbols.")
     parser.add_argument("--symbols-1h", default="all", help="'majors', 'all', or comma separated symbols.")
@@ -920,7 +920,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ws-shard-size", type=int, default=180)
     parser.add_argument("--output-dir", default="logs/reconcile")
     args = parser.parse_args()
-    args.intervals = [item.lower() for item in parse_csv(args.intervals)]
+    intervals = (item.strip() for item in args.intervals.split(","))
+    args.intervals = [item if item == "1M" else item.lower() for item in intervals if item]
     args.major_symbols = parse_csv(args.major_symbols)
     args.offsets_ms = parse_int_csv(args.offsets_ms)
     args.full_offsets_all = args.full_offsets_ms.strip().lower() == "all"

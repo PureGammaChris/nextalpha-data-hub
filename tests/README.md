@@ -1,5 +1,20 @@
 # tests
 
+## 离线回归测试
+
+请在完整的 Git 检出目录中运行。部分用例依赖仓库内的脚本和 Compose 模板。使用 Python 3.11 或更高版本，首次安装依赖需要访问包源。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[test]"
+python -m pytest -q --disable-socket --allow-unix-socket
+```
+
+这组测试禁用网络连接，只允许本地 Unix 套接字。无需启动 Redis、Docker 或配置 webhook。
+
+## 连接运行中的服务
+
 用于本地或服务器上做「下游客户端接入」烟雾测试，验证：
 
 - 能否同时消费 `klines.all.1h`、`klines.majors.1h` 两个 K 线 topic；

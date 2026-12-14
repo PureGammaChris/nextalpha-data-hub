@@ -13,3 +13,4 @@ __pycache__
 !README.md
 deploy/docker/docker-compose.yaml
 terminals
+.env
