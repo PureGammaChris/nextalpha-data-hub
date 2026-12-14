@@ -1,5 +1,26 @@
 # tests
 
+## 离线回归测试
+
+请在完整的 Git 检出目录中运行。部分用例依赖仓库内的脚本和 Compose 模板。使用 Python 3.11 或更高版本，首次安装依赖需要访问包源。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[test]"
+python -m pytest -q --disable-socket --allow-unix-socket
+```
+
+这组测试禁用网络连接，只允许本地 Unix 套接字。无需启动 Redis、Docker 或配置 webhook。
+
+在支持 Unix 套接字的系统上，`tests/test_standalone_runtime.py` 使用真实的 WebSocket 服务端和客户端，配合模拟行情，检查三种运行模式下的监听失败、重连后的历史回放和正常停机前的最后一次推送。单独运行这组检查可使用以下命令。
+
+```bash
+python -m pytest -q --disable-socket --allow-unix-socket tests/test_standalone_runtime.py
+```
+
+## 连接运行中的服务
+
 用于本地或服务器上做「下游客户端接入」烟雾测试，验证：
 
 - 能否同时消费 `klines.all.1h`、`klines.majors.1h` 两个 K 线 topic；

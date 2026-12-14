@@ -57,6 +57,8 @@ alerts:
 
 webhook:
   enabled: false
+  # Prefer env vars for secrets: WEBHOOK__URL, WEBHOOK__ALERTS_URL.
+  # Empty/null values here do not override the env vars.
   url: ""
   alerts_url: ""
 

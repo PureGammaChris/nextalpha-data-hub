@@ -6,11 +6,44 @@ Binance U perpetual market watcher for:
 - Pushing closed 1h klines to downstream strategy consumers.
 - Latency observability across exchange ingress, service publish, and downstream receipt.
 
-> **Python 3.11+** · [下载 0.1.1rc2](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.2) · [安装与配置](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.2/README.md)
+> **Python 3.11+** · [下载 0.1.1rc3](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.3) · [安装与配置](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.3/README.md)
 >
-> RC2 修复 FastAPI 正常停机时最后一批行情可能未广播的问题。下载 wheel、`config.example.yaml` 和 `SHA256SUMS`，校验后按该版本的说明安装。可先用 `nextalpha-watcher --version` 检查安装结果，启动行情服务前还需准备 Redis。
+> RC3 修复了独立运行时 WebSocket 监听失败却继续采集行情的问题。若端口已被占用，`nextalpha-watcher run` 会报告错误并以非零状态退出。
 
 ## Quick start
+
+### 安装 Python 候选版
+
+使用 Python 3.11 或更高版本。在 [GitHub Releases](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.3) 下载 wheel、`config.example.yaml` 和 `SHA256SUMS`，放到同一空目录。以下命令适用于 Linux。
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+确认 wheel 和示例配置均显示 `OK` 后，再安装并核对版本输出为 `nextalpha-watcher 0.1.1rc3`。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install ./nextalpha_market_watcher-0.1.1rc3-py3-none-any.whl
+nextalpha-watcher --version
+nextalpha-watcher run --help
+```
+
+安装时 pip 会解析依赖，查看版本和帮助无需启动服务。若需从源码构建，同版本的 `.tar.gz` 内含示例配置。
+
+使用 `nextalpha-watcher run` 时，若任一启用的 WebSocket 服务无法监听或意外退出，进程会停止采集并关闭其余监听器。在 `--mode all` 下，告警和 K 线两个端口都必须可用。遇到地址占用错误时，请检查是否已启动另一实例，或在本地配置中调整 `websocket.alerts_port` 和 `websocket.klines_port` 后重启。
+
+FastAPI 模式沿用 RC2 的停机流程。`nextalpha-watcher serve` 会先发出停止信号，最多等待 5 秒，让后台任务处理最后的 K 线批次和延迟记录。超时后服务请求取消任务，再等待最多 1 秒。强制退出或超时仍可能丢失未处理的数据。
+
+实际运行前，请确认本机 Redis 在 `127.0.0.1:6379` 可用，且能访问 Binance 行情接口。示例配置只订阅少量交易对，默认关闭 webhook。复制到单独的文件后再调整配置。
+
+```bash
+cp -n config.example.yaml config.local.yaml
+nextalpha-watcher run --config config.local.yaml --mode all
+```
+
+Docker Compose、测试和开发脚本请使用完整的 Git 仓库。离线回归测试见 [测试指南](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.3/tests/README.md)。
 
 ### Docker Compose（推荐）
 
@@ -46,18 +79,41 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build \
   market-watcher-alerts market-watcher-klines
 ```
 
+### Webhook 密钥（环境变量）
+
+Lark webhook URL 属于密钥，**不要写入 YAML 提交到仓库**。YAML 中保持 `url: ""` / `alerts_url: ""`，通过环境变量注入
+（嵌套字段用 `__` 分隔，YAML 中为空或 null 的值不会覆盖环境变量；YAML 中非空值优先于环境变量）：
+
+| 环境变量 | 对应配置 | 说明 |
+|----------|----------|------|
+| `WEBHOOK__URL` | `webhook.url` | 默认 Lark 机器人 webhook（K线批次/诊断通知） |
+| `WEBHOOK__ALERTS_URL` | `webhook.alerts_url` | 告警专用 webhook；为空时复用 `WEBHOOK__URL` |
+
+Docker Compose 会从仓库根目录的 `.env`（已在 `.gitignore` 中）读取上述变量：
+
+```bash
+cat > .env <<'ENV'
+WEBHOOK__URL=https://open.larksuite.com/open-apis/bot/v2/hook/<token>
+WEBHOOK__ALERTS_URL=https://open.larksuite.com/open-apis/bot/v2/hook/<token>
+ENV
+```
+
+更新环境变量后，运行原部署使用的 `docker compose up -d` 命令重新创建容器并加载新值。
+
 改配置：编辑 `config.docker.yaml` 后 `docker compose restart market-watcher-alerts market-watcher-klines`。  
 本地试跑少量交易对：将其中 `binance.use_test_symbols` 设为 `true` 并填写 `test_symbols`。
 
 本机一条进程跑全功能（不推荐与 compose 双服务同时跑同一 Redis 全量）：  
 `nextalpha-watcher run --config config.example.yaml --mode all`
 
-### 本机 Python
+FastAPI 和独立 WebSocket 服务都按广播调用顺序发送消息，一次广播最多并发写入 32 个客户端；单次写入默认最多等待 5 秒。写入失败或超时的连接会从广播列表移除，并尽力关闭。慢连接不会阻止同批次其他可写连接先收到消息，但包含该连接的广播仍可能延后下一批消息。
+
+### 从 Git 检出目录开发
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -e .
+python -m pip install -e ".[test]"
 nextalpha-watcher run --config ./config.example.yaml
 ```
 
