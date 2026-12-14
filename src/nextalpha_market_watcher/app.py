@@ -183,9 +183,10 @@ class App:
         publishes_done = asyncio.Event()
         ws_tasks: list[asyncio.Task[None]] = []
         if self._alerts_ws is not None:
-            ws_tasks.append(asyncio.create_task(self._alerts_ws.serve_until_stop(stop_event)))
+            ws_tasks.append(asyncio.create_task(self._alerts_ws.serve_until_stop(stop_event), name="alerts"))
         if self._klines_ws is not None:
-            ws_tasks.append(asyncio.create_task(self._klines_ws.serve_until_stop(publishes_done)))
+            ws_tasks.append(asyncio.create_task(self._klines_ws.serve_until_stop(publishes_done), name="klines"))
+        stop_wait = asyncio.create_task(stop_event.wait())
         try:
             ingest_task = asyncio.create_task(self._run_ingestion(syms))
             refresh_task = asyncio.create_task(
@@ -200,16 +201,22 @@ class App:
                 major_stale_flush_task = asyncio.create_task(self._run_major_stale_flush(stop_event))
             if self._cfg.service_mode in ("klines", "all") and self._klines_passthrough_mode:
                 passthrough_flush_task = asyncio.create_task(self._run_passthrough_shard_flush(stop_event))
-            stop_wait = asyncio.create_task(stop_event.wait())
 
             while True:
-                wait_set = {ingest_task, refresh_task, stop_wait}
+                wait_set = {ingest_task, refresh_task, stop_wait, *ws_tasks}
                 done, _pending = await asyncio.wait(
                     wait_set,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
-                if stop_wait in done:
+                # A failed listener must not leave ingestion running without a downstream endpoint.
+                for listener in ws_tasks:
+                    if listener in done:
+                        listener.result()
+                        if not stop_event.is_set():
+                            raise RuntimeError(f"{listener.get_name()} WebSocket listener exited before shutdown")
+
+                if stop_event.is_set():
                     if ingest_task and not ingest_task.done():
                         ingest_task.cancel()
                     if refresh_task and not refresh_task.done():
@@ -269,6 +276,7 @@ class App:
         finally:
             stop_event.set()
             to_cancel = [
+                stop_wait,
                 ingest_task,
                 refresh_task,
                 heartbeat_task,

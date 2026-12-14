@@ -6,6 +6,7 @@ import httpx
 
 from nextalpha_market_watcher.app import App
 from nextalpha_market_watcher.config import AppConfig
+from nextalpha_market_watcher.fastapi_ws_hub import FastAPIWsHub
 
 
 class SymbolRefreshTest(unittest.IsolatedAsyncioTestCase):
@@ -18,7 +19,7 @@ class SymbolRefreshTest(unittest.IsolatedAsyncioTestCase):
                 config.metrics.enabled = False
                 config.binance.symbols_refresh_seconds = 0
                 stop = asyncio.Event()
-                app = App(config, klines_ws=AsyncMock())
+                app = App(config, klines_ws=FastAPIWsHub(name="klines"))
                 started = []
 
                 async def ingest(symbols):
