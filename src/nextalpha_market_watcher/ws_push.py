@@ -3,14 +3,22 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Protocol
 
 import orjson
 import websockets
-from websockets.server import WebSocketServerProtocol
 
 from .ws_fanout import send_to_recipients
 
 logger = logging.getLogger(__name__)
+
+
+class StandaloneConnection(Protocol):
+    """Operations shared by legacy and asyncio websockets server connections."""
+
+    async def send(self, message: str, /) -> None: ...
+    async def close(self) -> None: ...
+    async def wait_closed(self) -> None: ...
 
 
 class WsBroadcaster:
@@ -19,7 +27,7 @@ class WsBroadcaster:
         host: str,
         port: int,
         name: str,
-        on_client_connected: Callable[[WebSocketServerProtocol], Awaitable[None]] | None = None,
+        on_client_connected: Callable[[StandaloneConnection], Awaitable[None]] | None = None,
         default_topic: str | None = None,
         *,
         send_timeout_s: float = 5.0,
@@ -30,12 +38,12 @@ class WsBroadcaster:
         self._on_client_connected = on_client_connected
         self._default_topic = default_topic
         self._send_timeout_s = max(0.1, float(send_timeout_s))
-        self._clients: set[WebSocketServerProtocol] = set()
+        self._clients: set[StandaloneConnection] = set()
         self._lock = asyncio.Lock()
         self._broadcast_lock = asyncio.Lock()
 
     async def serve_until_stop(self, stop: asyncio.Event) -> None:
-        async def _handler(ws: WebSocketServerProtocol) -> None:
+        async def _handler(ws: StandaloneConnection) -> None:
             async with self._lock:
                 self._clients.add(ws)
             logger.info("ws.client.connected name=%s clients=%s", self._name, len(self._clients))
@@ -61,7 +69,7 @@ class WsBroadcaster:
             async with self._lock:
                 clients = tuple(self._clients)
 
-            async def send_one(ws: WebSocketServerProtocol) -> bool:
+            async def send_one(ws: StandaloneConnection) -> bool:
                 try:
                     async with asyncio.timeout(self._send_timeout_s):
                         await ws.send(message)
@@ -83,5 +91,5 @@ class WsBroadcaster:
         async with self._lock:
             return len(self._clients)
 
-    async def topics_for(self, _ws: WebSocketServerProtocol) -> set[str]:
+    async def topics_for(self, _ws: StandaloneConnection) -> set[str]:
         return {self._default_topic} if self._default_topic else set()

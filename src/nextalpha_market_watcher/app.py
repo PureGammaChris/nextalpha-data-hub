@@ -12,7 +12,6 @@ import httpx
 import orjson
 import redis.asyncio as redis
 from fastapi import WebSocket
-from websockets.server import WebSocketServerProtocol
 
 from .alerts import AlertEngine, AlertSignal
 from .binance_client import BinanceClient
@@ -21,7 +20,7 @@ from .latency import LatencyEvent
 from .metrics import start_metrics_server
 from .models import ClosedKline
 from .notifier import Notifier
-from .ws_push import WsBroadcaster
+from .ws_push import StandaloneConnection, WsBroadcaster
 
 logger = logging.getLogger(__name__)
 
@@ -1305,11 +1304,11 @@ class App:
             expired = self._major_published_close_order.popleft()
             self._major_published_close_times.discard(expired)
 
-    async def _on_klines_client_connected(self, ws: WebSocketServerProtocol | WebSocket) -> None:
+    async def _on_klines_client_connected(self, ws: StandaloneConnection | WebSocket) -> None:
         topics = await self._topics_for_client(ws)
         await self._replay_klines_client(ws, topics)
 
-    async def _topics_for_client(self, ws: WebSocketServerProtocol | WebSocket) -> set[str]:
+    async def _topics_for_client(self, ws: StandaloneConnection | WebSocket) -> set[str]:
         topics_for = getattr(self._klines_ws, "topics_for", None)
         if callable(topics_for):
             try:
@@ -1322,14 +1321,14 @@ class App:
             topics.add(self._klines_all_topic)
         return topics
 
-    async def _send_ws_text(self, ws: WebSocketServerProtocol | WebSocket, text: str) -> None:
+    async def _send_ws_text(self, ws: StandaloneConnection | WebSocket, text: str) -> None:
         send_text = getattr(ws, "send_text", None)
         if callable(send_text):
             await send_text(text)
             return
         await ws.send(text)
 
-    async def _replay_klines_client(self, ws: WebSocketServerProtocol | WebSocket, topics: set[str]) -> None:
+    async def _replay_klines_client(self, ws: StandaloneConnection | WebSocket, topics: set[str]) -> None:
         if self._klines_recent_maxlen <= 0:
             return
         async with self._klines_recent_lock:
