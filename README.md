@@ -6,9 +6,9 @@ Binance U perpetual market watcher for:
 - Pushing closed 1h klines to downstream strategy consumers.
 - Latency observability across exchange ingress, service publish, and downstream receipt.
 
-> **Python 3.11+** · [下载 0.1.1rc2](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.2) · [安装与配置](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.2/README.md)
+> **Python 3.11+** · [下载 0.1.1rc3](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.3) · [安装与配置](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.3/README.md)
 >
-> RC2 修复 FastAPI 正常停机时最后一批行情可能未广播的问题。下载 wheel、`config.example.yaml` 和 `SHA256SUMS`，校验后按该版本的说明安装。可先用 `nextalpha-watcher --version` 检查安装结果，启动行情服务前还需准备 Redis。
+> RC3 修复了独立运行时 WebSocket 监听失败却继续采集行情的问题。若端口已被占用，`nextalpha-watcher run` 会报告错误并以非零状态退出。
 
 ## Quick start
 
