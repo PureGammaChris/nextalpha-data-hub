@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 import yaml
@@ -12,6 +13,37 @@ from .app import App
 from .config import AppConfig, ServiceMode
 from .fastapi_ws_hub import FastAPIWsHub
 from .logging_utils import setup_logging
+
+
+logger = logging.getLogger(__name__)
+_SHUTDOWN_GRACE_SECONDS = 5.0
+_SHUTDOWN_CANCEL_SECONDS = 1.0
+
+
+def _consume_runtime_result(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def _wait_for_runtime_shutdown(task: asyncio.Task[None]) -> None:
+    try:
+        done, _ = await asyncio.wait((task,), timeout=_SHUTDOWN_GRACE_SECONDS)
+        if done:
+            return
+        logger.warning("runtime.shutdown.grace_timeout seconds=%s", _SHUTDOWN_GRACE_SECONDS)
+        task.cancel()
+        done, _ = await asyncio.wait((task,), timeout=_SHUTDOWN_CANCEL_SECONDS)
+        if not done:
+            logger.error("runtime.shutdown.cancel_timeout seconds=%s", _SHUTDOWN_CANCEL_SECONDS)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    finally:
+        # A task that finishes after the cancellation deadline can still fail.
+        if task.done():
+            _consume_runtime_result(task)
+        else:
+            task.add_done_callback(_consume_runtime_result)
 
 
 def _load_config(path: str, service_mode: ServiceMode | None = None) -> AppConfig:
@@ -47,10 +79,8 @@ def create_app(config_path: str, service_mode: ServiceMode | None = None) -> Fas
             yield
         finally:
             stop_event.set()
-            if runtime_task is not None and not runtime_task.done():
-                runtime_task.cancel()
             if runtime_task is not None:
-                await asyncio.gather(runtime_task, return_exceptions=True)
+                await _wait_for_runtime_shutdown(runtime_task)
 
     app = FastAPI(title="nextalpha-market-watcher", lifespan=lifespan)
 
