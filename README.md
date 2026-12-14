@@ -6,33 +6,35 @@ Binance U perpetual market watcher for:
 - Pushing closed 1h klines to downstream strategy consumers.
 - Latency observability across exchange ingress, service publish, and downstream receipt.
 
-> **Python 3.11+** · [下载 0.1.1rc2](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.2) · [安装与配置](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.2/README.md)
+> **Python 3.11+** · [下载 0.1.1rc3](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.3) · [安装与配置](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.3/README.md)
 >
-> RC2 修复 FastAPI 正常停机时最后一批行情可能未广播的问题。下载 wheel、`config.example.yaml` 和 `SHA256SUMS`，校验后按该版本的说明安装。可先用 `nextalpha-watcher --version` 检查安装结果，启动行情服务前还需准备 Redis。
+> RC3 修复了独立运行时 WebSocket 监听失败却继续采集行情的问题。若端口已被占用，`nextalpha-watcher run` 会报告错误并以非零状态退出。
 
 ## Quick start
 
 ### 安装 Python 候选版
 
-使用 Python 3.11 或更高版本。在 [GitHub Releases](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.2) 下载 wheel、`config.example.yaml` 和 `SHA256SUMS`，放到同一空目录。以下命令适用于 Linux。
+使用 Python 3.11 或更高版本。在 [GitHub Releases](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.3) 下载 wheel、`config.example.yaml` 和 `SHA256SUMS`，放到同一空目录。以下命令适用于 Linux。
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-确认 wheel 和示例配置均显示 `OK` 后，再安装并核对版本输出为 `nextalpha-watcher 0.1.1rc2`。
+确认 wheel 和示例配置均显示 `OK` 后，再安装并核对版本输出为 `nextalpha-watcher 0.1.1rc3`。
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install ./nextalpha_market_watcher-0.1.1rc2-py3-none-any.whl
+python -m pip install ./nextalpha_market_watcher-0.1.1rc3-py3-none-any.whl
 nextalpha-watcher --version
 nextalpha-watcher run --help
 ```
 
 安装时 pip 会解析依赖，查看版本和帮助无需启动服务。若需从源码构建，同版本的 `.tar.gz` 内含示例配置。
 
-本版修复了 FastAPI 服务停机时立即取消后台任务的问题。`nextalpha-watcher serve` 会先发出停止信号，最多等待 5 秒，让后台任务处理最后的 K 线批次和延迟记录。超时后服务请求取消任务，再等待最多 1 秒。强制退出或超时仍可能丢失未处理的数据。
+使用 `nextalpha-watcher run` 时，若任一启用的 WebSocket 服务无法监听或意外退出，进程会停止采集并关闭其余监听器。在 `--mode all` 下，告警和 K 线两个端口都必须可用。遇到地址占用错误时，请检查是否已启动另一实例，或在本地配置中调整 `websocket.alerts_port` 和 `websocket.klines_port` 后重启。
+
+FastAPI 模式沿用 RC2 的停机流程。`nextalpha-watcher serve` 会先发出停止信号，最多等待 5 秒，让后台任务处理最后的 K 线批次和延迟记录。超时后服务请求取消任务，再等待最多 1 秒。强制退出或超时仍可能丢失未处理的数据。
 
 实际运行前，请确认本机 Redis 在 `127.0.0.1:6379` 可用，且能访问 Binance 行情接口。示例配置只订阅少量交易对，默认关闭 webhook。复制到单独的文件后再调整配置。
 
@@ -41,7 +43,7 @@ cp -n config.example.yaml config.local.yaml
 nextalpha-watcher run --config config.local.yaml --mode all
 ```
 
-Docker Compose、测试和开发脚本请使用完整的 Git 仓库。离线回归测试见 [测试指南](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.2/tests/README.md)。
+Docker Compose、测试和开发脚本请使用完整的 Git 仓库。离线回归测试见 [测试指南](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.3/tests/README.md)。
 
 ### Docker Compose（推荐）
 

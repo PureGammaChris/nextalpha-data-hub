@@ -13,6 +13,12 @@ python -m pytest -q --disable-socket --allow-unix-socket
 
 这组测试禁用网络连接，只允许本地 Unix 套接字。无需启动 Redis、Docker 或配置 webhook。
 
+在支持 Unix 套接字的系统上，`tests/test_standalone_runtime.py` 使用真实的 WebSocket 服务端和客户端，配合模拟行情，检查三种运行模式下的监听失败、重连后的历史回放和正常停机前的最后一次推送。单独运行这组检查可使用以下命令。
+
+```bash
+python -m pytest -q --disable-socket --allow-unix-socket tests/test_standalone_runtime.py
+```
+
 ## 连接运行中的服务
 
 用于本地或服务器上做「下游客户端接入」烟雾测试，验证：

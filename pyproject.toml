@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nextalpha-market-watcher"
-version = "0.1.1rc2"
+version = "0.1.1rc3"
 description = "Binance U perpetual market watcher with alerting and 1h close push."
 readme = "README.md"
 requires-python = ">=3.11"
