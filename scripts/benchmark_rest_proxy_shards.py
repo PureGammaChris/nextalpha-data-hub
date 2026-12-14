@@ -19,6 +19,11 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
+if __package__:
+    from . import benchmark_kline_target as kline_target
+else:
+    import benchmark_kline_target as kline_target
+
 
 DEFAULT_MAJOR_SYMBOLS = "BTCUSDT,ETHUSDT,BNBUSDT,SOLUSDT,XRPUSDT"
 DEFAULT_OUTPUT_DIR = "logs/rest_proxy_shard_latency"
@@ -88,12 +93,6 @@ class RequestPacer:
 
 def now_ms() -> int:
     return int(time.time() * 1000)
-
-
-def ms_text(value: int | None) -> str:
-    if value is None:
-        return ""
-    return datetime.fromtimestamp(value / 1000).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def parse_csv(raw: str) -> list[str]:
@@ -232,7 +231,9 @@ def latest_closed_kline_close_ms(server_time_ms: int, interval: str) -> int:
     interval_ms = INTERVAL_MS.get(interval)
     if interval_ms is None:
         raise ValueError(f"Unsupported interval for automatic endTime: {interval!r}")
-    current_open_ms = (server_time_ms // interval_ms) * interval_ms
+    # Binance weeks open on Monday, four days after the Thursday Unix epoch.
+    anchor_ms = 4 * INTERVAL_MS["1d"] if interval == "1w" else 0
+    current_open_ms = server_time_ms - (server_time_ms - anchor_ms) % interval_ms
     return current_open_ms - 1
 
 
@@ -300,6 +301,7 @@ async def fetch_rest_kline(
     limit: int,
     end_time_ms: int | None,
     require_exact_close: bool,
+    symbol_close: bool = False,
 ) -> dict[str, Any]:
     await pacer.wait()
     request_start_ms = now_ms()
@@ -307,12 +309,13 @@ async def fetch_rest_kline(
     params: dict[str, Any] = {"symbol": symbol, "interval": interval, "limit": limit}
     if end_time_ms is not None:
         params["endTime"] = end_time_ms
+    result: dict[str, Any] | None = None
     try:
         resp = await client.get(url, params=params)
         response_ms = now_ms()
         status = resp.status_code
         used_weight_1m = resp.headers.get("x-mbx-used-weight-1m")
-        result: dict[str, Any] = {
+        result = {
             "symbol": symbol,
             "status": status,
             "http_ok": 200 <= status < 300,
@@ -331,22 +334,21 @@ async def fetch_rest_kline(
         resp.raise_for_status()
         rows = resp.json()
         result["rows"] = len(rows) if isinstance(rows, list) else 0
-        matched_close_ms: int | None = None
-        if isinstance(rows, list):
-            if end_time_ms is not None:
-                for row in reversed(rows):
-                    if isinstance(row, list) and len(row) >= 8 and int(row[6]) == end_time_ms:
-                        matched_close_ms = int(row[6])
-                        break
-            elif rows and isinstance(rows[-1], list) and len(rows[-1]) >= 8:
-                matched_close_ms = int(rows[-1][6])
+        if not isinstance(rows, list):
+            result["error"] = "unexpected_response"
+            return result
+        matched_close_ms = kline_target.match_close_time(rows, end_time_ms, symbol_close)
         result["matched_close_time_ms"] = matched_close_ms
         result["data_ok"] = matched_close_ms is not None
-        if require_exact_close and end_time_ms is not None and matched_close_ms != end_time_ms:
+        if require_exact_close and end_time_ms is not None and matched_close_ms is None:
             result["error"] = "missing_close_time"
         result["ok"] = bool(result["http_ok"] and (result["data_ok"] or not require_exact_close))
         return result
     except Exception as exc:
+        if result is not None:
+            result["error"] = type(exc).__name__
+            result["message"] = str(exc)
+            return result
         response_ms = now_ms()
         return {
             "symbol": symbol,
@@ -419,6 +421,7 @@ async def run_proxy_shard(
                 args.kline_limit,
                 end_time_ms,
                 args.require_exact_close,
+                kline_target.uses_symbol_close(args),
             )
 
     timeout = httpx.Timeout(args.rest_timeout_seconds)
@@ -440,7 +443,7 @@ async def run_proxy_shard(
         "failures": failures,
         "rate_limited": rate_limited,
         "per_request_ms": summarize(request_costs),
-        "results": [] if args.no_details else results,
+        "results": results,
     }
 
 
@@ -469,9 +472,10 @@ async def run_round(
     rate_limited = sum(int(item["rate_limited"]) for item in shard_results)
     shard_wall_values = [float(item["shard_wall_ms"]) for item in shard_results]
     request_values: list[float] = []
-    for item in shard_results:
-        if item.get("results"):
-            request_values.extend(float(result.get("request_cost_ms") or 0) for result in item["results"])
+    for shard in shard_results:
+        request_values.extend(float(result["request_cost_ms"]) for result in shard["results"])
+        if args.no_details:
+            shard["results"] = []
     return {
         "event": "rest_proxy_shard_round",
         "round_index": round_index,
@@ -525,8 +529,7 @@ def render_markdown(payload: dict[str, Any], json_name: str, csv_name: str) -> s
         f"- rounds: {config['rounds']}",
         f"- per_proxy_concurrency: {config['per_proxy_concurrency'] or 'symbol_count'}",
         f"- per_proxy_min_interval_ms: {config['per_proxy_min_interval_ms']}",
-        f"- target_close_time_ms: {payload['target']['end_time_ms']}",
-        f"- target_close_time: {payload['target']['end_time']}",
+        *kline_target.markdown_target(payload["target"]),
         "",
         "## Summary",
         "",
@@ -681,8 +684,12 @@ async def main_async() -> None:
         else:
             server_time = await fetch_server_time(args.rest_base, metadata_proxy, args.rest_timeout_seconds)
             server_time_ms = int(server_time.get("server_time_ms") or server_time.get("fallback_local_ms") or now_ms())
-            end_time_ms = latest_closed_kline_close_ms(server_time_ms, args.interval)
+            if kline_target.uses_symbol_close(args):
+                end_time_ms = server_time_ms - kline_target.THREE_DAYS_MS
+            else:
+                end_time_ms = latest_closed_kline_close_ms(server_time_ms, args.interval)
 
+    target = kline_target.describe_target(end_time_ms, kline_target.uses_symbol_close(args))
     print(
         json.dumps(
             {
@@ -693,7 +700,7 @@ async def main_async() -> None:
                 "symbols_per_proxy": args.symbols_per_proxy,
                 "assignment": args.assignment,
                 "interval": args.interval,
-                "end_time_ms": end_time_ms,
+                **target,
             },
             ensure_ascii=False,
         ),
@@ -740,10 +747,7 @@ async def main_async() -> None:
         },
         "proxy_probe_results": probe_results,
         "server_time": server_time,
-        "target": {
-            "end_time_ms": end_time_ms,
-            "end_time": ms_text(end_time_ms),
-        },
+        "target": target,
         "selected_symbol_count": len(symbols),
         "selected_symbols": symbols,
         "summary": summary,

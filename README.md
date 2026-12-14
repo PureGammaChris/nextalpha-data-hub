@@ -12,6 +12,30 @@ Binance U perpetual market watcher for:
 
 ## Quick start
 
+### 安装 Python 候选版
+
+使用 Python 3.11 或更高版本。在 [GitHub Releases](https://github.com/PureGammaChris/nextalpha-data-hub/releases/tag/v0.1.1-rc.1) 下载 wheel、`config.example.yaml` 和 `SHA256SUMS`，放到同一空目录。以下命令适用于 Linux。
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install ./nextalpha_market_watcher-0.1.1rc1-py3-none-any.whl
+nextalpha-watcher --version
+nextalpha-watcher run --help
+```
+
+请确认 wheel 和示例配置的校验结果均为 `OK`。安装时 pip 会解析依赖，查看版本和帮助无需启动服务。若需从源码构建，同版本的 `.tar.gz` 内含示例配置。
+
+实际运行前，请确认本机 Redis 在 `127.0.0.1:6379` 可用，且能访问 Binance 行情接口。示例配置只订阅少量交易对，默认关闭 webhook。复制到单独的文件后再调整配置。
+
+```bash
+cp -n config.example.yaml config.local.yaml
+nextalpha-watcher run --config config.local.yaml --mode all
+```
+
+Docker Compose、测试和开发脚本请使用完整的 Git 仓库。离线回归测试见 [测试指南](https://github.com/PureGammaChris/nextalpha-data-hub/blob/v0.1.1-rc.1/tests/README.md)。
+
 ### Docker Compose（推荐）
 
 在仓库根目录使用 **`config.docker.yaml`**。  
@@ -46,18 +70,41 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build \
   market-watcher-alerts market-watcher-klines
 ```
 
+### Webhook 密钥（环境变量）
+
+Lark webhook URL 属于密钥，**不要写入 YAML 提交到仓库**。YAML 中保持 `url: ""` / `alerts_url: ""`，通过环境变量注入
+（嵌套字段用 `__` 分隔，YAML 中为空或 null 的值不会覆盖环境变量；YAML 中非空值优先于环境变量）：
+
+| 环境变量 | 对应配置 | 说明 |
+|----------|----------|------|
+| `WEBHOOK__URL` | `webhook.url` | 默认 Lark 机器人 webhook（K线批次/诊断通知） |
+| `WEBHOOK__ALERTS_URL` | `webhook.alerts_url` | 告警专用 webhook；为空时复用 `WEBHOOK__URL` |
+
+Docker Compose 会从仓库根目录的 `.env`（已在 `.gitignore` 中）读取上述变量：
+
+```bash
+cat > .env <<'ENV'
+WEBHOOK__URL=https://open.larksuite.com/open-apis/bot/v2/hook/<token>
+WEBHOOK__ALERTS_URL=https://open.larksuite.com/open-apis/bot/v2/hook/<token>
+ENV
+```
+
+更新环境变量后，运行原部署使用的 `docker compose up -d` 命令重新创建容器并加载新值。
+
 改配置：编辑 `config.docker.yaml` 后 `docker compose restart market-watcher-alerts market-watcher-klines`。  
 本地试跑少量交易对：将其中 `binance.use_test_symbols` 设为 `true` 并填写 `test_symbols`。
 
 本机一条进程跑全功能（不推荐与 compose 双服务同时跑同一 Redis 全量）：  
 `nextalpha-watcher run --config config.example.yaml --mode all`
 
-### 本机 Python
+FastAPI 和独立 WebSocket 服务都按广播调用顺序发送消息，一次广播最多并发写入 32 个客户端；单次写入默认最多等待 5 秒。写入失败或超时的连接会从广播列表移除，并尽力关闭。慢连接不会阻止同批次其他可写连接先收到消息，但包含该连接的广播仍可能延后下一批消息。
+
+### 从 Git 检出目录开发
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -e .
+python -m pip install -e ".[test]"
 nextalpha-watcher run --config ./config.example.yaml
 ```
 
